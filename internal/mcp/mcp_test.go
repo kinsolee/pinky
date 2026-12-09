@@ -124,7 +124,7 @@ func TestToolList(t *testing.T) {
 	}
 	want := []string{"phone_connect", "phone_release", "phone_observe", "phone_tap", "phone_type", "phone_swipe", "phone_pinch", "phone_drag", "phone_key",
 		"phone_launch", "phone_apps", "phone_batch", "phone_read_list", "phone_wait_for", "phone_files", "phone_app",
-		"phone_logs", "phone_traffic", "phone_device", "phone_request_approval", "phone_handoff",
+		"phone_logs", "phone_traffic", "phone_device", "phone_request_approval", "phone_handoff", "phone_clipboard",
 		"phone_task_run", "phone_task_status", "phone_task_wait", "phone_task_steer", "phone_task_cancel", "phone_task_list"}
 	got := map[string]*sdk.Tool{}
 	for _, tool := range res.Tools {
@@ -672,5 +672,55 @@ func TestPhoneDrag(t *testing.T) {
 	}
 	if in := h.dev.Inputs()[len(h.dev.Inputs())-1]; in.Kind != "drag" || in.P != (screen.Point{X: 540, Y: 648}) {
 		t.Fatalf("batch input %+v", in)
+	}
+}
+
+func TestPhoneClipboardAndObserveMeta(t *testing.T) {
+	h := newHarness(t)
+	c := h.connect(t, "claude-code")
+	c.call(t, "phone_connect", map[string]any{"task": "Clipboard and meta test"})
+
+	// Default observe omits meta: line.
+	obsDefault, isErr := c.call(t, "phone_observe", nil)
+	if isErr || strings.Contains(obsDefault, "\nmeta: ") {
+		t.Fatalf("default observe should not include meta:\n%s", obsDefault)
+	}
+
+	// Opt-in include_meta emits structured JSON metadata.
+	obsMeta, isErr := c.call(t, "phone_observe", map[string]any{"include_meta": true})
+	if isErr || !strings.Contains(obsMeta, "\nmeta: {") {
+		t.Fatalf("include_meta observe missing meta line:\n%s", obsMeta)
+	}
+	_, metaLine, _ := strings.Cut(obsMeta, "\nmeta: ")
+	metaLine, _, _ = strings.Cut(metaLine, "\n")
+	var parsed struct {
+		Width    int `json:"width"`
+		Height   int `json:"height"`
+		App      struct{ ID, Name string } `json:"app"`
+		Elements []struct {
+			Ref    int      `json:"ref"`
+			Role   string   `json:"role"`
+			Label  string   `json:"label"`
+			ID     string   `json:"id"`
+			Bounds struct{ X, Y, W, H int } `json:"bounds"`
+			States []string `json:"states"`
+		} `json:"elements"`
+	}
+	if err := json.Unmarshal([]byte(metaLine), &parsed); err != nil {
+		t.Fatalf("unmarshal meta JSON %q: %v", metaLine, err)
+	}
+	if parsed.Width != 1080 || parsed.Height != 2400 || parsed.App.ID == "" || len(parsed.Elements) == 0 {
+		t.Fatalf("unexpected meta payload: %+v", parsed)
+	}
+
+	// Clipboard write & read via MCP.
+	sample := "https://vt.tiktok.com/ZSMcpTest/"
+	w, isErr := c.call(t, "phone_clipboard", map[string]any{"action": "write", "text": sample})
+	if isErr || !strings.HasPrefix(w, "settled") {
+		t.Fatalf("clipboard write:\n%s", w)
+	}
+	r, isErr := c.call(t, "phone_clipboard", map[string]any{"action": "read"})
+	if isErr || !strings.Contains(r, `clipboard: "https://vt.tiktok.com/ZSMcpTest/"`) {
+		t.Fatalf("clipboard read:\n%s", r)
 	}
 }

@@ -140,8 +140,11 @@ type Result struct {
 	Files      []FileView
 	Saved      []SavedFile  // files written for the agent on Pinky's computer (save.go)
 	Log        string       // phone_logs: the log lines or crash reports, as text
-	Switches   []SwitchView // phone_device
-	About      *PhoneAbout  // phone_device's read: the phone's model, system, battery and storage
+	Switches      []SwitchView // phone_device
+	About         *PhoneAbout  // phone_device's read: the phone's model, system, battery and storage
+	ClipboardRead bool         // phone_clipboard: true when action is read
+	Clipboard     string       // phone_clipboard: clipboard text on read
+	IncludeMeta   bool         // phone_observe: include structured screen/element metadata line
 
 	// outOfTime: the call's budget ran out before the screen could be
 	// read (outOfTimeBeforeAction, outOfTimeAfterAction).
@@ -243,6 +246,9 @@ type ObserveRequest struct {
 	// Save saves the screenshot under this name in the phone's folder on
 	// Pinky's computer (save.go), with or without Screenshot.
 	Save string
+	// IncludeMeta asks for structured JSON metadata (dimensions, app id,
+	// element ids/bounds/states) appended as a single meta line in MCP output.
+	IncludeMeta bool
 }
 
 // WaitForRequest is phone_wait_for.
@@ -1651,6 +1657,7 @@ func (s *Session) Observe(ctx context.Context, req ObserveRequest) *Result {
 	}
 	from, to, switched := g.switchedApp(l, cur, readAt, false)
 	res = g.screenResult(l, cur, true)
+	res.IncludeMeta = req.IncludeMeta
 	res.Status = StatusSettled
 	if switched {
 		res.Message = strings.TrimSpace(res.Message + " " + switchedNote(from, to))

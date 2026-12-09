@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"image/jpeg"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/DIYgod/pinky/internal/gateway"
+	"github.com/DIYgod/pinky/internal/screen"
 )
 
 // render turns a gateway result into an MCP tool result. The text is for
@@ -104,6 +106,11 @@ func writeResult(b *strings.Builder, res *gateway.Result, indent string) {
 	for _, f := range res.Saved {
 		line(fmt.Sprintf("saved: %s · %s", f.Path, gateway.SizeText(f.Size)))
 	}
+	if res.ClipboardRead {
+		if raw, err := json.Marshal(res.Clipboard); err == nil {
+			line("clipboard: " + string(raw))
+		}
+	}
 	for i, st := range res.Steps {
 		b.WriteString(indent)
 		fmt.Fprintf(b, "step %d: ", i+1)
@@ -173,6 +180,70 @@ func writeResult(b *strings.Builder, res *gateway.Result, indent string) {
 	case len(res.Diff) > 0:
 		line(strings.Join(res.Diff, "\n"))
 	}
+	if res.IncludeMeta && res.Screen != nil {
+		if raw, err := encodeScreenMeta(res.Screen); err == nil {
+			line("meta: " + string(raw))
+		}
+	}
+}
+
+type metaApp struct {
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
+}
+
+type metaRect struct {
+	X int `json:"x"`
+	Y int `json:"y"`
+	W int `json:"w"`
+	H int `json:"h"`
+}
+
+type metaElement struct {
+	Ref    int      `json:"ref"`
+	Role   string   `json:"role"`
+	Label  string   `json:"label"`
+	ID     string   `json:"id,omitempty"`
+	Bounds metaRect `json:"bounds"`
+	States []string `json:"states,omitempty"`
+	Source string   `json:"source,omitempty"`
+}
+
+type metaPayload struct {
+	Width    int           `json:"width"`
+	Height   int           `json:"height"`
+	App      metaApp       `json:"app"`
+	Elements []metaElement `json:"elements"`
+}
+
+func encodeScreenMeta(s *screen.Screen) ([]byte, error) {
+	els := make([]metaElement, 0, len(s.Elements))
+	for _, e := range s.Elements {
+		id := e.ID
+		if e.Hidden {
+			id = ""
+		}
+		els = append(els, metaElement{
+			Ref:   e.Ref,
+			Role:  e.Role,
+			Label: e.Label,
+			ID:    id,
+			Bounds: metaRect{
+				X: e.Bounds.X,
+				Y: e.Bounds.Y,
+				W: e.Bounds.W,
+				H: e.Bounds.H,
+			},
+			States: e.States,
+			Source: string(e.Source),
+		})
+	}
+	return json.Marshal(metaPayload{
+		Width:    s.Width,
+		Height:   s.Height,
+		App:      metaApp{ID: s.App.ID, Name: s.App.Name},
+		Elements: els,
+	})
 }
 
 // aboutLines are the phone in a phone_device read: "phone: Pixel 8 ·

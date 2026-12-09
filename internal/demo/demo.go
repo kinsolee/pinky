@@ -140,7 +140,8 @@ type Device struct {
 	noSwitch   map[string]string
 	appLocales map[string]string
 	// vit is the battery and storage it reports (vitals.go).
-	vit vitals
+	vit       vitals
+	clipboard string
 }
 
 // NewDevice returns a demo phone. Android phones use the Pixel launcher,
@@ -635,6 +636,28 @@ func (d *Device) Touch2(ctx context.Context, a driver.TouchAction, p, q screen.P
 // Close implements driver.Device.
 func (d *Device) Close() error { return nil }
 
+// SetClipboard implements driver.Clipboard.
+func (d *Device) SetClipboard(ctx context.Context, text string) error {
+	if err := d.check(ctx); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	d.clipboard = text
+	d.mu.Unlock()
+	d.record(Input{Kind: "set_clipboard", Text: text})
+	return nil
+}
+
+// Clipboard implements driver.Clipboard.
+func (d *Device) Clipboard(ctx context.Context) (string, error) {
+	if err := d.check(ctx); err != nil {
+		return "", err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.clipboard, nil
+}
+
 // SetVideo turns the phone's video stream on (the default) or off, for
 // tests of a mirror without a picture.
 func (d *Device) SetVideo(on bool) {
@@ -672,4 +695,5 @@ var (
 	_ driver.PersonWatcher = (*Device)(nil)
 	_ driver.Pincher       = (*Device)(nil)
 	_ driver.Dragger       = (*Device)(nil)
+	_ driver.Clipboard     = (*Device)(nil)
 )

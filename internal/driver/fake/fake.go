@@ -84,6 +84,7 @@ type Device struct {
 	logs      map[string][]driver.LogLine
 	crashes   map[string][]driver.CrashReport
 	devBuilds map[string]bool
+	clipboard string
 }
 
 // linkHandler is the apps that open links starting with prefix.
@@ -272,6 +273,22 @@ func (d *Device) Touch2(_ context.Context, a driver.TouchAction, p, q screen.Poi
 // Close implements driver.Device.
 func (d *Device) Close() error { return nil }
 
+// SetClipboard implements driver.Clipboard.
+func (d *Device) SetClipboard(_ context.Context, text string) error {
+	d.mu.Lock()
+	d.clipboard = text
+	d.mu.Unlock()
+	d.record(Action{Kind: "set_clipboard", Text: text})
+	return nil
+}
+
+// Clipboard implements driver.Clipboard.
+func (d *Device) Clipboard(context.Context) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.clipboard, nil
+}
+
 var (
 	_ driver.Provider     = (*Provider)(nil)
 	_ driver.Device       = (*Device)(nil)
@@ -280,4 +297,5 @@ var (
 	_ driver.Dragger      = (*Device)(nil)
 	_ driver.MultiToucher = (*Device)(nil)
 	_ driver.LinkOpener   = (*Device)(nil)
+	_ driver.Clipboard    = (*Device)(nil)
 )

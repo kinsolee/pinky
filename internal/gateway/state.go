@@ -340,6 +340,9 @@ type lease struct {
 	// filesGranted is set when the person allowed copying files to the
 	// phone for the rest of the task.
 	filesGranted bool
+	// clipboardGranted is set when the person allowed reading the clipboard
+	// under strict presets for the rest of the task.
+	clipboardGranted bool
 	// appGrants holds what the person allowed phone_app to do for the rest
 	// of the task (appGrantKey).
 	appGrants map[string]bool

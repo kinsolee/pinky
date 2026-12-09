@@ -88,11 +88,12 @@ type releaseIn struct {
 }
 
 type observeIn struct {
-	Device     string `json:"device,omitempty" jsonschema:"The phone, by device id or name. Required when this session holds more than one phone, or once Pinky says several tasks share it."`
-	WaitMS     int    `json:"wait_ms,omitempty" jsonschema:"Wait up to this many milliseconds (at most 30000) for the screen to change, for example while something loads."`
-	Screenshot bool   `json:"screenshot,omitempty" jsonschema:"Also return a screenshot. Use it only when the element list is not enough. Some clients show you a smaller copy of tool images: to keep the full-resolution picture, use save."`
-	Save       string `json:"save,omitempty" jsonschema:"Save a full-resolution screenshot under this name in the phone's folder on Pinky's computer, for a bug report or a pull request: onboarding-1.png (.png unless you name .jpg; a file of that name is replaced). Returns its path, or over HTTP a one-time download link. The image comes back to you only with screenshot: true."`
-	OCR        bool   `json:"ocr,omitempty" jsonschema:"Also read all the text the screen's pixels show that no element does (text in images, maps, games, web pages), as ocr lines. Android adds them by itself where the list looks empty or sparse; iPhones on every read."`
+	Device      string `json:"device,omitempty" jsonschema:"The phone, by device id or name. Required when this session holds more than one phone, or once Pinky says several tasks share it."`
+	WaitMS      int    `json:"wait_ms,omitempty" jsonschema:"Wait up to this many milliseconds (at most 30000) for the screen to change, for example while something loads."`
+	Screenshot  bool   `json:"screenshot,omitempty" jsonschema:"Also return a screenshot. Use it only when the element list is not enough. Some clients show you a smaller copy of tool images: to keep the full-resolution picture, use save."`
+	Save        string `json:"save,omitempty" jsonschema:"Save a full-resolution screenshot under this name in the phone's folder on Pinky's computer, for a bug report or a pull request: onboarding-1.png (.png unless you name .jpg; a file of that name is replaced). Returns its path, or over HTTP a one-time download link. The image comes back to you only with screenshot: true."`
+	OCR         bool   `json:"ocr,omitempty" jsonschema:"Also read all the text the screen's pixels show that no element does (text in images, maps, games, web pages), as ocr lines. Android adds them by itself where the list looks empty or sparse; iPhones on every read."`
+	IncludeMeta bool   `json:"include_meta,omitempty" jsonschema:"Also return a single compact JSON metadata line (meta: {...}) containing screen dimensions, foreground app id, and each element's ref, role, label, resource id, bounds and states."`
 }
 
 type tapIn struct {
@@ -313,6 +314,14 @@ type handoffIn struct {
 	ApprovalID string `json:"approval_id,omitempty" jsonschema:"From an approval_pending result: repeat the call with this id to keep waiting."`
 }
 
+type clipboardIn struct {
+	Device     string `json:"device,omitempty" jsonschema:"The phone, by device id or name. Required when this session holds more than one phone, or once Pinky says several tasks share it."`
+	Action     string `json:"action,omitempty" jsonschema:"read (default): read the phone's clipboard text, returned as a JSON-quoted string on the clipboard: line; write: replace the phone's clipboard text with text."`
+	Text       string `json:"text,omitempty" jsonschema:"For write: the text to put on the clipboard, up to 16384 characters."`
+	Intent     string `json:"intent,omitempty" jsonschema:"One sentence on why, shown to the person on the approval panel and in history."`
+	ApprovalID string `json:"approval_id,omitempty" jsonschema:"From an approval_pending result: repeat the call with this id to keep waiting."`
+}
+
 // schema derives the input schema of T and lets patch add enums and limits.
 func schema[T any](patch func(props map[string]*jsonschema.Schema)) *jsonschema.Schema {
 	s, err := jsonschema.For[T](nil)
@@ -465,7 +474,7 @@ func (s *Server) addTools(srv *sdk.Server, remote bool) {
 		func(ctx context.Context, req *sdk.CallToolRequest, in observeIn) (*sdk.CallToolResult, any, error) {
 			return s.result(req, remote, s.session(req, remote).Observe(ctx, gateway.ObserveRequest{
 				Call:   gateway.Call{Device: strings.TrimSpace(in.Device), Progress: progress(ctx, req)},
-				WaitMS: in.WaitMS, Screenshot: in.Screenshot, OCR: in.OCR, Save: in.Save})), nil, nil
+				WaitMS: in.WaitMS, Screenshot: in.Screenshot, OCR: in.OCR, Save: in.Save, IncludeMeta: in.IncludeMeta})), nil, nil
 		})
 
 	sdk.AddTool(srv, &sdk.Tool{Name: "phone_tap", Title: "Tap",
@@ -774,6 +783,17 @@ func (s *Server) addTools(srv *sdk.Server, remote bool) {
 			return render(s.session(req, remote).Handoff(ctx, gateway.HandoffRequest{
 				Call:   gateway.Call{Device: strings.TrimSpace(in.Device), ApprovalID: strings.TrimSpace(in.ApprovalID), Progress: progress(ctx, req)},
 				Reason: in.Reason})), nil, nil
+		})
+
+	sdk.AddTool(srv, &sdk.Tool{Name: "phone_clipboard", Title: "Read or write the clipboard",
+		Description: "Read or write the phone's text clipboard. read returns a clipboard: <json string> line with the current text (\"\") when empty or non-text; " +
+			"write puts text onto the phone's clipboard. Watch-only agents cannot use it; read-only agents and read-only mode cannot write.",
+		InputSchema: schema[clipboardIn](func(p map[string]*jsonschema.Schema) { enum(p["action"], "read", "write") }),
+		Annotations: &sdk.ToolAnnotations{DestructiveHint: boolp(false), OpenWorldHint: boolp(false)}},
+		func(ctx context.Context, req *sdk.CallToolRequest, in clipboardIn) (*sdk.CallToolResult, any, error) {
+			return render(s.session(req, remote).Clipboard(ctx, gateway.ClipboardRequest{
+				Call:   gateway.Call{Device: strings.TrimSpace(in.Device), Intent: strings.TrimSpace(in.Intent), ApprovalID: strings.TrimSpace(in.ApprovalID), Progress: progress(ctx, req)},
+				Action: in.Action, Text: in.Text})), nil, nil
 		})
 
 	s.addTaskTools(srv, remote)
