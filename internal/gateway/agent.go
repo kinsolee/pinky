@@ -1285,7 +1285,7 @@ func (s *Session) approveAgent(ctx context.Context, c Call, title string, readOn
 	if g.agentApproved(ctx, s.agent) {
 		return nil
 	}
-	if g.opt.TrustNewAgents || s.agent.Trusted {
+	if g.opt.TrustNewAgents || s.agent.Trusted || (s.agent.Name != "" && slices.Contains(g.opt.AllowedAgents, s.agent.Name)) {
 		g.allowAgent(s.agent)
 		return nil
 	}

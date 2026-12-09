@@ -11,6 +11,8 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -38,12 +40,15 @@ func runDaemon(args []string) error {
 	httpAddr := fs.String("http", "", `also serve MCP over Streamable HTTP at this address, such as "`+ui.DefaultRemoteAddr+`"; each request needs the agent token (`+"`pinky token`"+`)`)
 	mirror := fs.Bool("mirror", false, "also show the phones in a web browser at "+webmirror.URL()+"; its secret link is printed to a terminal only")
 	mirrorControl := fs.Bool("mirror-control", false, "with --mirror, also let the browser use the phones; the control link is printed to a terminal only")
+	var allowAgents stringListFlag
+	fs.Var(&allowAgents, "allow-agent", "allow this agent's first connection without asking (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return flagError(err)
 	}
 	if err := wordsUsageError(fs); err != nil {
 		return err
 	}
+	c.AllowedAgents = expandAllowedAgents(allowAgents)
 	c.Log = newLogger(os.Stderr, *verbose)
 	if dirs, err := api.DefaultDirs(); err == nil && dirs.Ensure() == nil {
 		crashes := captureCrashes(dirs, "daemon", c.Log)
@@ -129,6 +134,7 @@ type gatewayConfig struct {
 	ApprovalTimeout time.Duration
 	IdleTimeout     time.Duration
 	NoScreenshots   bool
+	AllowedAgents   []string
 	Log             *slog.Logger
 	// PIN hands out a phone's saved PIN for unlocking from the computer;
 	// nil turns that off (the daemon has no one to confirm it).
@@ -217,6 +223,7 @@ func startGateway(c gatewayConfig) (*runningGateway, error) {
 		// Fake phones cannot hurt anything, so agents need no first approval
 		// and socket clients may answer approvals (for scripted tests).
 		TrustNewAgents:  c.Fake,
+		AllowedAgents:   c.AllowedAgents,
 		PIN:             c.PIN,
 		UnlockWindowPIN: c.UnlockWindowPIN,
 		TrafficKeys:     trafficKeys(c.Fake),
@@ -294,4 +301,43 @@ func trafficKeys(fake bool) secret.Store {
 		return nil
 	}
 	return secret.System()
+}
+
+type stringListFlag []string
+
+func (f *stringListFlag) String() string {
+	if f == nil {
+		return ""
+	}
+	return strings.Join(*f, ",")
+}
+
+func (f *stringListFlag) Set(s string) error {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	*f = append(*f, s)
+	return nil
+}
+
+func expandAllowedAgents(names []string) []string {
+	if len(names) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(names)*2)
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if !slices.Contains(out, name) {
+			out = append(out, name)
+		}
+		remote := name + mcp.RemoteSuffix
+		if !slices.Contains(out, remote) {
+			out = append(out, remote)
+		}
+	}
+	return out
 }

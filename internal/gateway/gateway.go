@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -67,6 +68,9 @@ type Options struct {
 	// TrustNewAgents skips the approval of an agent's first connection. Use
 	// it only with fake devices.
 	TrustNewAgents bool
+	// AllowedAgents lists exact agent names whose first connection is approved
+	// without asking the person; all other safety rules still apply.
+	AllowedAgents []string
 	// DefaultScope is what a newly approved agent may do; default everything.
 	DefaultScope Scope
 	// PIN returns a phone's saved PIN when the person asks to unlock it
@@ -221,6 +225,7 @@ var _ API = (*Gateway)(nil)
 // and keeps discovering in the background until Close.
 func New(o Options) (*Gateway, error) {
 	o.defaults()
+	o.AllowedAgents = slices.Clone(o.AllowedAgents)
 	g := &Gateway{
 		opt:              o,
 		log:              o.Logger,
