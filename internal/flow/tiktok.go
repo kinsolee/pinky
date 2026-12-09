@@ -669,7 +669,6 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 
 	var (
 		shareTaps         int
-		shareWaits        int
 		goal              = goalReachSearch
 		misses            int
 		actions           int
@@ -746,14 +745,13 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 		return link, nil
 	}
 
-	store := func(link string) (bool, error) {
+	storeResolved := func(link string, res *LinkResolution, targetCard *activeCard, epoch int) (bool, error) {
 		var productURL string
 		var failure string
 		if id, ok := ProductIDFromURL(link); ok {
 			productURL = link
 			_ = id
-		} else {
-			res := rt.ResolveLink(ctx, link)
+		} else if res != nil {
 			if res.Matched {
 				if _, ok := ProductIDFromURL(res.URL); ok {
 					productURL = res.URL
@@ -769,18 +767,17 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 
 		productID, hasID := ProductIDFromURL(productURL)
 		var frame *cardFrame
-		if card != nil {
-			if card.shareFrame != nil {
-				frame = card.shareFrame
+		if targetCard != nil {
+			if targetCard.shareFrame != nil {
+				frame = targetCard.shareFrame
 			} else {
-				frame = card.productFrame
+				frame = targetCard.productFrame
 			}
 		}
 		pos := CardTopLeft
-		if card != nil {
-			pos = card.position
+		if targetCard != nil {
+			pos = targetCard.position
 		}
-		epoch := searchEpoch
 		if epoch < 1 {
 			epoch = 1
 		}
@@ -815,8 +812,8 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 				return false, err
 			}
 			var rel *float64
-			if card != nil && card.relevance != nil {
-				v := math.Round(*card.relevance*1000) / 1000
+			if targetCard != nil && targetCard.relevance != nil {
+				v := math.Round(*targetCard.relevance*1000) / 1000
 				rel = &v
 			}
 			items = append(items, TiktokShopLinkItem{
@@ -824,11 +821,11 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 				ProductID:         productID,
 				FinalURL:          CanonicalProductURL(productID),
 				Position:          pos,
-				Ad:                card != nil && card.ad,
-				Sold:              card != nil && card.sold,
+				Ad:                targetCard != nil && targetCard.ad,
+				Sold:              targetCard != nil && targetCard.sold,
 				Relevance:         rel,
 				SearchEpoch:       epoch,
-				Sheet:             card != nil && card.sheet,
+				Sheet:             targetCard != nil && targetCard.sheet,
 				ProductScreenshot: shot,
 			})
 			rt.Decide(fmt.Sprintf("stored link %d/%d: %s", len(items), params.Count, productID))
@@ -836,8 +833,44 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 		if err := updatePartial(); err != nil {
 			return false, err
 		}
-		card = nil
 		return len(items) >= params.Count, nil
+	}
+
+	store := func(link string) (bool, error) {
+		var res *LinkResolution
+		if _, ok := ProductIDFromURL(link); !ok {
+			r := rt.ResolveLink(ctx, link)
+			res = &r
+		}
+		done, err := storeResolved(link, res, card, searchEpoch)
+		card = nil
+		return done, err
+	}
+
+	type pendingLinkResolve struct {
+		link  string
+		card  *activeCard
+		epoch int
+		ch    chan LinkResolution
+	}
+	var pendingResolve *pendingLinkResolve
+
+	flushPendingResolve := func(record bool) (bool, error) {
+		if pendingResolve == nil {
+			return false, nil
+		}
+		p := pendingResolve
+		pendingResolve = nil
+		var res LinkResolution
+		select {
+		case res = <-p.ch:
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+		if record {
+			rt.recordLinkResolution(p.link, res)
+		}
+		return storeResolved(p.link, &res, p.card, p.epoch)
 	}
 
 	typeKeyword := func() error {
@@ -973,10 +1006,18 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 		rt.Decide(fmt.Sprintf("cards: %s qualify%s; opened %s", qualStr, skipStr, openStr))
 
 		var chosen *cardView
+		var firstUnlocated *cardView
 		for i := range qualified {
-			if !opened[qualified[i].position] {
-				chosen = &qualified[i]
+			q := &qualified[i]
+			if opened[q.position] {
+				continue
+			}
+			if located(nil, q.box, string(q.position)+"_card", false) && q.box.Box != nil {
+				chosen = q
 				break
+			}
+			if firstUnlocated == nil {
+				firstUnlocated = q
 			}
 		}
 		if chosen != nil {
@@ -987,35 +1028,42 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 				sold:     chosen.sold >= 0.5,
 			}
 			shareTaps = 0
-			shareWaits = 0
-			if located(nil, chosen.box, string(chosen.position)+"_card", false) && chosen.box.Box != nil {
-				setGoal(goalOpenShare)
-				src := CoordJevBox
-				if mirrored[chosen.position] {
-					src = CoordJevBoxMirrored
-				}
-				tapped, err := rt.Tap(ctx, obs, JevBoxCenter(*chosen.box.Box), string(chosen.position)+" card", TapOptions{
-					CoordSource: src,
-				})
-				if err != nil {
-					return err
-				}
-				if tapped {
-					cardJustTapped = true
-				} else {
-					setGoal(goalPick)
-				}
-				return nil
-			}
 			setGoal(goalOpenShare)
-			conf := 0.0
-			if chosen.box.Confidence != nil {
-				conf = *chosen.box.Confidence
+			src := CoordJevBox
+			if mirrored[chosen.position] {
+				src = CoordJevBoxMirrored
 			}
-			return miss(
-				fmt.Sprintf("card box confidence %.2f is below %.2f", conf, T.Box),
-				fmt.Sprintf("Open the product card in the %s position of the TikTok Shop results grid by tapping its photo. Stop when its product page shows.", positionWords[chosen.position]),
-			)
+			// Allow PDP payload hydration before the first Share tap while keeping settle < DefaultColdStartDelay.
+			tapped, err := rt.Tap(ctx, obs, JevBoxCenter(*chosen.box.Box), string(chosen.position)+" card", TapOptions{
+				SettleDelay: max(rt.settleDelay, 1400*time.Millisecond),
+				CoordSource: src,
+			})
+			if err != nil {
+				return err
+			}
+			if tapped {
+				cardJustTapped = true
+			} else {
+				card = nil
+				setGoal(goalPick)
+			}
+			return nil
+		}
+		if firstUnlocated != nil {
+			card = nil
+			setGoal(goalPick)
+			if len(opened) > 0 && scrolls < params.MaxScrolls {
+				rt.Decide("remaining qualified cards have no usable box; scrolling")
+			} else {
+				conf := 0.0
+				if firstUnlocated.box.Confidence != nil {
+					conf = *firstUnlocated.box.Confidence
+				}
+				return miss(
+					fmt.Sprintf("%s card box confidence %.2f is below %.2f", firstUnlocated.position, conf, T.Box),
+					fmt.Sprintf("Open the product card in the %s position of the TikTok Shop results grid by tapping its photo. Stop when its product page shows.", positionWords[firstUnlocated.position]),
+				)
+			}
 		}
 
 		anyProduct := false
@@ -1028,7 +1076,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 		if !anyProduct && gridWaits < 2 {
 			gridWaits++
 			rt.Decide("no product cards visible yet; wait for the grid")
-			return rt.Sleep(ctx, minDuration(rt.coldStartDelay, 1200*time.Millisecond))
+			return rt.Sleep(ctx, min(rt.coldStartDelay, 1200*time.Millisecond))
 		}
 		gridWaits = 0
 		if scrolls >= params.MaxScrolls {
@@ -1051,7 +1099,23 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 	for {
 		obs, err := rt.Observe(ctx, string(goal), goalQuestions[goal], map[string]any{"keyword": keyword})
 		if err != nil {
+			if pendingResolve != nil && ctx.Err() == nil {
+				_, _ = flushPendingResolve(false)
+			}
 			return false, nil, "", err
+		}
+		if pendingResolve != nil {
+			done, fErr := flushPendingResolve(true)
+			if fErr != nil {
+				return false, nil, "", fErr
+			}
+			if done {
+				res, bErr := buildResult(false)
+				if bErr != nil {
+					return false, nil, "", bErr
+				}
+				return true, res, fmt.Sprintf("collected %d links", len(items)), nil
+			}
 		}
 		a := obs.Answers
 		page := pageOf(a)
@@ -1267,7 +1331,6 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 				card = nil
 				cardJustTapped = false
 				shareTaps = 0
-				shareWaits = 0
 				backs = 0
 				videoBacks = 0
 				rt.Decide(fmt.Sprintf("screen is persistently %s; restart app (%d/2)", page, uncertainRestarts))
@@ -1577,6 +1640,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 						return false, nil, "", err
 					}
 					tapped, tErr := rt.Tap(ctx, obs, copyTarget.point, "Copy link", TapOptions{
+						SettleDelay:  min(rt.settleDelay, rt.clipboardPollInterval),
 						CoordSource:  copyTarget.source,
 						ExpectLabels: TikTokExpectedLabels["copy_link"],
 					})
@@ -1616,6 +1680,31 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 						}
 						continue
 					}
+					if _, hasID := ProductIDFromURL(link); !hasID && len(items)+1 < params.Count {
+						// Even if this link resolves to a new product, more items are still needed,
+						// so overlap HTTP short-link expansion with BACK and the next Observe().
+						copiedCard := card
+						copiedEpoch := searchEpoch
+						card = nil
+						ch := make(chan LinkResolution, 1)
+						pendingResolve = &pendingLinkResolve{
+							link:  link,
+							card:  copiedCard,
+							epoch: copiedEpoch,
+							ch:    ch,
+						}
+						go func(u string) {
+							ch <- rt.resolveLinkOnly(ctx, u)
+						}(link)
+						setGoal(goalReturn)
+						if _, bErr := back(obs, a, "back to results"); bErr != nil {
+							if ctx.Err() == nil {
+								_, _ = flushPendingResolve(false)
+							}
+							return false, nil, "", bErr
+						}
+						continue
+					}
 					done, sErr := store(link)
 					if sErr != nil {
 						return false, nil, "", sErr
@@ -1644,15 +1733,8 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 			}
 
 			if page == "product_detail" {
-				if goal == goalCopy && shareWaits < 2 {
-					shareWaits++
-					rt.Decide("share panel not open yet after tapping Share; wait")
-					if err := rt.Sleep(ctx, minDuration(rt.shareSettleDelay, 800*time.Millisecond)); err != nil {
-						return false, nil, "", err
-					}
-					continue
-				}
 				if goal == goalCopy {
+					rt.Decide("share panel not open after tapping Share; re-tap Share")
 					setGoal(goalOpenShare)
 				}
 				if sheet {
@@ -1683,7 +1765,6 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 									card.shareFrame = &cardFrame{img: obs.Screen.Source, step: obs.Step.Index}
 								}
 								shareTaps++
-								shareWaits = 0
 								goal = goalCopy
 								break
 							}
@@ -1724,7 +1805,6 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 				}
 				if shareTarget := aim(obs, "share_icon", shareBox); shareTarget != nil && shareTaps < 2 {
 					shareTaps++
-					shareWaits = 0
 					tapped, tErr := rt.Tap(ctx, obs, shareTarget.point, "Share icon", TapOptions{
 						SettleDelay:  rt.shareSettleDelay,
 						CoordSource:  shareTarget.source,
@@ -1797,11 +1877,4 @@ func searchFieldText(obs *Observation) (string, bool) {
 		}
 	}
 	return "", false
-}
-
-func minDuration(a, b time.Duration) time.Duration {
-	if a < b {
-		return a
-	}
-	return b
 }

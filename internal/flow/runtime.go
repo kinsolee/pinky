@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -31,11 +32,11 @@ const (
 	// DefaultColdStartDelay is the default wait after launching/waking/restarting an app.
 	DefaultColdStartDelay = 1500 * time.Millisecond
 	// DefaultShareSettleDelay is the default wait after tapping Share for the panel to slide in.
-	DefaultShareSettleDelay = 2000 * time.Millisecond
+	DefaultShareSettleDelay = 1000 * time.Millisecond
 	// DefaultClipboardPollTimeout is the max wait for clipboard change after tapping Copy link.
 	DefaultClipboardPollTimeout = 8 * time.Second
 	// DefaultClipboardPollInterval is the polling interval when waiting for clipboard change.
-	DefaultClipboardPollInterval = 500 * time.Millisecond
+	DefaultClipboardPollInterval = 150 * time.Millisecond
 
 	// ConsentNeedsHuman is the reason prefix when a consent notice cannot be dismissed by BACK + restart.
 	ConsentNeedsHuman = "consent_dialog_needs_human"
@@ -845,6 +846,7 @@ type FlowRuntime struct {
 	device                driver.Device
 	jev                   *JevClient
 	linkResolver          *LinkResolver
+	ownTransport          *http.Transport
 	thresholds            FlowThresholds
 	allowed               []string
 	forbidden             []string
@@ -944,9 +946,17 @@ func NewFlowRuntime(opts FlowOptions) (*FlowRuntime, error) {
 	if launchMode == "" {
 		launchMode = LaunchRestart
 	}
+	var ownTransport *http.Transport
 	resolver := opts.LinkResolver
 	if resolver == nil {
+		ownTransport = &http.Transport{
+			Proxy:               http.ProxyFromEnvironment,
+			MaxIdleConns:        16,
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     30 * time.Second,
+		}
 		resolver = NewLinkResolver()
+		resolver.Transport = ownTransport
 	}
 
 	forbidden := append([]string(nil), DefaultForbiddenTexts...)
@@ -972,6 +982,7 @@ func NewFlowRuntime(opts FlowOptions) (*FlowRuntime, error) {
 		device:                opts.Device,
 		jev:                   opts.Jev,
 		linkResolver:          resolver,
+		ownTransport:          ownTransport,
 		thresholds:            thresholds,
 		allowed:               allowed,
 		forbidden:             forbidden,
@@ -1028,6 +1039,9 @@ func NewFlowRuntime(opts FlowOptions) (*FlowRuntime, error) {
 
 // Run executes fn inside the runtime lifecycle, ensuring report.json is atomically written.
 func (rt *FlowRuntime) Run(ctx context.Context, fn func(context.Context, *FlowRuntime) (bool, any, string, error)) *RunOutput {
+	if rt.ownTransport != nil {
+		defer rt.ownTransport.CloseIdleConnections()
+	}
 	var out RunOutput
 	func() {
 		if err := rt.start(ctx); err != nil {
@@ -1249,8 +1263,9 @@ func (rt *FlowRuntime) start(ctx context.Context) error {
 	return nil
 }
 
-// Observe takes one screenshot, encodes it in memory for JEV, and runs driver.Device.Observe(OCR:false)
-// in parallel with the JEV judgment request.
+// Observe captures a screenshot and reads the UI tree (driver.Device.Observe(OCR:false))
+// concurrently, then encodes the screenshot and sends the JEV judgment request while any
+// remaining UI tree read finishes.
 func (rt *FlowRuntime) Observe(ctx context.Context, goal string, questions map[string]JevQuestion, state map[string]any) (*Observation, error) {
 	if err := rt.commit(ctx); err != nil {
 		return nil, err
@@ -1264,13 +1279,30 @@ func (rt *FlowRuntime) Observe(ctx context.Context, goal string, questions map[s
 			return nil, err
 		}
 
-		img, err := rt.device.Screenshot(ctx)
+		type treeRes struct {
+			scr *screen.Screen
+			err error
+			ms  int64
+		}
+		obsCtx, cancelObs := context.WithCancel(ctx)
+		treeCh := make(chan treeRes, 1)
+		go func() {
+			t0 := rt.now()
+			scr, oErr := rt.device.Observe(obsCtx, driver.ObserveOptions{OCR: false})
+			treeCh <- treeRes{scr: scr, err: oErr, ms: rt.now().Sub(t0).Milliseconds()}
+		}()
+
+		img, err := rt.device.Screenshot(obsCtx)
 		if err != nil {
+			cancelObs()
+			<-treeCh
 			step.Error = fmt.Sprintf("screenshot failed: %v", err)
 			return nil, err
 		}
 
 		if waker, ok := rt.device.(driver.Waker); ok && rt.wakes < 3 && IsBlackImage(img) {
+			<-treeCh
+			cancelObs()
 			rt.wakes++
 			rt.addAction(map[string]any{"type": "wake"})
 			if wErr := waker.Wake(ctx); wErr != nil {
@@ -1285,12 +1317,16 @@ func (rt *FlowRuntime) Observe(ctx context.Context, goal string, questions map[s
 
 		enc, err := EncodeJevScreen(img, DefaultJevScreenMaxEdge)
 		if err != nil {
+			cancelObs()
+			<-treeCh
 			step.Error = err.Error()
 			return nil, err
 		}
 		if rt.runDir != "" {
 			step.Screenshot = fmt.Sprintf("step-%03d.%s", step.Index, enc.Image.Format)
 			if wErr := writeSecretFile(filepath.Join(rt.runDir, step.Screenshot), enc.Image.Data); wErr != nil {
+				cancelObs()
+				<-treeCh
 				return nil, wErr
 			}
 		}
@@ -1317,29 +1353,19 @@ func (rt *FlowRuntime) Observe(ctx context.Context, goal string, questions map[s
 		}
 		reqState["screen"] = enc.Image
 
-		type treeRes struct {
-			scr *screen.Screen
-			err error
-			ms  int64
-		}
 		type jevRes struct {
 			resp *JevResponse
 			err  error
 		}
-		treeCh := make(chan treeRes, 1)
 		jevCh := make(chan jevRes, 1)
 
-		go func() {
-			t0 := rt.now()
-			scr, oErr := rt.device.Observe(ctx, driver.ObserveOptions{OCR: false})
-			treeCh <- treeRes{scr: scr, err: oErr, ms: rt.now().Sub(t0).Milliseconds()}
-		}()
 		go func() {
 			resp, jErr := rt.jev.Ask(ctx, JevRequest{State: reqState, Questions: asked})
 			jevCh <- jevRes{resp: resp, err: jErr}
 		}()
 
 		tr := <-treeCh
+		cancelObs()
 		jr := <-jevCh
 
 		if tr.err != nil {
@@ -1757,14 +1783,16 @@ func (rt *FlowRuntime) StopForConsent(obs *Observation) {
 	}
 }
 
-// ResolveLink resolves a copied short link and records diagnostics on the current step.
-func (rt *FlowRuntime) ResolveLink(ctx context.Context, rawURL string) LinkResolution {
-	var res LinkResolution
+// resolveLinkOnly resolves a copied short link without mutating runtime step state.
+func (rt *FlowRuntime) resolveLinkOnly(ctx context.Context, rawURL string) LinkResolution {
 	if rt.resolveLinkFn != nil {
-		res = rt.resolveLinkFn(ctx, rawURL)
-	} else {
-		res = rt.linkResolver.Resolve(ctx, rawURL)
+		return rt.resolveLinkFn(ctx, rawURL)
 	}
+	return rt.linkResolver.Resolve(ctx, rawURL)
+}
+
+// recordLinkResolution records link resolution diagnostics on the current step.
+func (rt *FlowRuntime) recordLinkResolution(rawURL string, res LinkResolution) {
 	entry := map[string]any{
 		"type":     "resolve_link",
 		"link":     RedactURL(rawURL),
@@ -1782,6 +1810,12 @@ func (rt *FlowRuntime) ResolveLink(ctx context.Context, rawURL string) LinkResol
 		entry["hops"] = res.Hops
 	}
 	rt.addAction(entry)
+}
+
+// ResolveLink resolves a copied short link and records diagnostics on the current step.
+func (rt *FlowRuntime) ResolveLink(ctx context.Context, rawURL string) LinkResolution {
+	res := rt.resolveLinkOnly(ctx, rawURL)
+	rt.recordLinkResolution(rawURL, res)
 	return res
 }
 
