@@ -1,0 +1,976 @@
+package flow
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/DIYgod/pinky/internal/driver"
+	"github.com/DIYgod/pinky/internal/driver/fake"
+	"github.com/DIYgod/pinky/internal/screen"
+)
+
+// countingDevice wraps *fake.Device to track Observe/Screenshot/AppManager calls and verify no double Observe.
+type countingDevice struct {
+	*fake.Device
+	observeCalls atomic.Int32
+	stopCalls    atomic.Int32
+}
+
+func (c *countingDevice) Observe(ctx context.Context, opt driver.ObserveOptions) (*screen.Screen, error) {
+	if opt.OCR {
+		panic("unexpected Observe with OCR: true")
+	}
+	c.observeCalls.Add(1)
+	return c.Device.Observe(ctx, opt)
+}
+
+func (c *countingDevice) InspectPackage(context.Context, []string) (driver.Package, error) {
+	return driver.Package{}, nil
+}
+func (c *countingDevice) InstallPackage(context.Context, []string) error { return nil }
+func (c *countingDevice) UninstallApp(context.Context, string) error     { return nil }
+func (c *countingDevice) StopApp(_ context.Context, _ string) error {
+	c.stopCalls.Add(1)
+	return nil
+}
+
+func TestImageEncodingAndAnchorFrame(t *testing.T) {
+	src := image.NewRGBA(image.Rect(0, 0, 1080, 2400))
+	for y := 0; y < 2400; y++ {
+		for x := 0; x < 1080; x++ {
+			src.SetRGBA(x, y, color.RGBA{R: 120, G: 150, B: 180, A: 255})
+		}
+	}
+
+	enc, err := EncodeJevScreen(src, DefaultJevScreenMaxEdge)
+	if err != nil {
+		t.Fatalf("EncodeJevScreen failed: %v", err)
+	}
+	if enc.SourceWidth != 1080 || enc.SourceHeight != 2400 {
+		t.Fatalf("source size = %dx%d, want 1080x2400", enc.SourceWidth, enc.SourceHeight)
+	}
+	if enc.Image.Format != "jpg" || enc.Image.Width != 576 || enc.Image.Height != 1280 {
+		t.Fatalf("encoded JEV image = %s %dx%d, want jpg 576x1280", enc.Image.Format, enc.Image.Width, enc.Image.Height)
+	}
+	if len(enc.Image.Data) == 0 {
+		t.Fatal("empty JPEG output")
+	}
+
+	// Product screenshot lossless PNG + 0600 + sha256.
+	dir := t.TempDir()
+	shot, err := SaveProductScreenshot(dir, 1, 5, src)
+	if err != nil {
+		t.Fatalf("SaveProductScreenshot failed: %v", err)
+	}
+	if shot.File != "item-1-product.png" || shot.Width != 1080 || shot.Height != 2400 || shot.Step != 5 {
+		t.Fatalf("unexpected shot metadata: %+v", shot)
+	}
+	fullPath := filepath.Join(dir, shot.File)
+	info, err := os.Stat(fullPath)
+	if err != nil {
+		t.Fatalf("stat failed: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("file mode = %v, want 0600", info.Mode().Perm())
+	}
+	raw, err := os.ReadFile(fullPath)
+	if err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	sum := sha256.Sum256(raw)
+	if hex.EncodeToString(sum[:]) != shot.SHA256 {
+		t.Fatalf("sha256 mismatch")
+	}
+	decoded, err := png.Decode(strings.NewReader(string(raw)))
+	if err != nil || decoded.Bounds().Dx() != 1080 || decoded.Bounds().Dy() != 2400 {
+		t.Fatalf("decoded PNG invalid: err=%v", err)
+	}
+
+	// Black screen detection.
+	black := image.NewRGBA(image.Rect(0, 0, 400, 800))
+	if !IsBlackImage(black) {
+		t.Fatal("expected black image to be detected")
+	}
+	if IsBlackImage(src) {
+		t.Fatal("expected non-black image not to be detected as black")
+	}
+}
+
+func TestDetectConsentTerms(t *testing.T) {
+	strong := &screen.Screen{
+		Width: 1080, Height: 2400,
+		Elements: []screen.Element{
+			{Role: screen.RoleText, Label: "By continuing to use TikTok you agree to these terms", Bounds: screen.Rect{X: 100, Y: 800, W: 800, H: 100}},
+		},
+	}
+	det := DetectConsentInTree(strong)
+	if !det.Present || det.Source != "tree" {
+		t.Fatalf("expected strong consent detection, got %+v", det)
+	}
+
+	weakWithAck := &screen.Screen{
+		Width: 1080, Height: 2400,
+		Elements: []screen.Element{
+			{Role: screen.RoleText, Label: "Virtual Items and Rewards Policy update", Bounds: screen.Rect{X: 100, Y: 800, W: 800, H: 100}},
+			{Role: screen.RoleButton, Label: "Got it", Bounds: screen.Rect{X: 400, Y: 1200, W: 280, H: 90}},
+		},
+	}
+	det2 := DetectConsentInTree(weakWithAck)
+	if !det2.Present || det2.Term != "policy" {
+		t.Fatalf("expected weak+ack consent detection, got %+v", det2)
+	}
+
+	weakWithoutAck := &screen.Screen{
+		Width: 1080, Height: 2400,
+		Elements: []screen.Element{
+			{Role: screen.RoleText, Label: "Return policy", Bounds: screen.Rect{X: 100, Y: 800, W: 300, H: 50}},
+		},
+	}
+	if d := DetectConsentInTree(weakWithoutAck); d.Present {
+		t.Fatalf("ordinary return policy without ack should not trigger consent: %+v", d)
+	}
+}
+
+func TestTikTokShopLinksEndToEndItems(t *testing.T) {
+	type simState string
+	const (
+		stFeed       simState = "feed"
+		stShop       simState = "shop"
+		stSearch     simState = "search_empty"
+		stSearchText simState = "search_typed"
+		stGrid       simState = "grid"
+		stProduct1   simState = "product_1"
+		stShare1     simState = "share_1"
+		stProduct2   simState = "product_2"
+		stShare2     simState = "share_2"
+	)
+
+	var mu sync.Mutex
+	curState := stFeed
+	itemIdx := 0
+
+	fakeDev := fake.NewDevice("SER-001", "Pixel")
+	dev := &countingDevice{Device: fakeDev}
+
+	screenFor := func(s simState) *screen.Screen {
+		base := &screen.Screen{
+			Width:       1080,
+			Height:      2400,
+			Orientation: "portrait",
+			App:         screen.App{ID: TikTokPackage, Name: "TikTok"},
+		}
+		switch s {
+		case stFeed:
+			base.Elements = []screen.Element{
+				{Ref: 1, Role: screen.RoleTab, Label: "Shop", Bounds: screen.Rect{X: 380, Y: 80, W: 140, H: 90}},
+			}
+		case stShop:
+			base.Elements = []screen.Element{
+				{Ref: 2, Role: screen.RoleButton, Label: "Search", Bounds: screen.Rect{X: 100, Y: 120, W: 800, H: 100}},
+			}
+		case stSearch:
+			base.Keyboard = true
+			base.Elements = []screen.Element{
+				{Ref: 3, Role: screen.RoleInput, Label: "Search", Hint: "Search", Bounds: screen.Rect{X: 100, Y: 120, W: 700, H: 100}},
+			}
+		case stSearchText:
+			base.Keyboard = true
+			base.Elements = []screen.Element{
+				{Ref: 3, Role: screen.RoleInput, Label: "fone bluetooth", Content: "fone bluetooth", Hint: "Search", Bounds: screen.Rect{X: 100, Y: 120, W: 700, H: 100}},
+			}
+		case stGrid:
+			base.Elements = []screen.Element{
+				{Ref: 4, Role: screen.RoleText, Label: "Best match", Bounds: screen.Rect{X: 40, Y: 280, W: 220, H: 60}},
+			}
+		case stProduct1, stProduct2:
+			base.Elements = []screen.Element{
+				{Ref: 5, Role: screen.RoleButton, Label: "Share", Bounds: screen.Rect{X: 840, Y: 110, W: 90, H: 90}},
+			}
+		case stShare1, stShare2:
+			base.Elements = []screen.Element{
+				{Ref: 6, Role: screen.RoleButton, Label: "Copy link", Bounds: screen.Rect{X: 90, Y: 1820, W: 180, H: 160}},
+			}
+		}
+		return base
+	}
+
+	fakeDev.SetScreen(screenFor(stFeed))
+	fakeDev.OnInput(func(a fake.Action) {
+		if a.Kind == "set_clipboard" {
+			return
+		}
+		var setClip string
+		mu.Lock()
+		switch curState {
+		case stFeed:
+			if a.Kind == "tap" {
+				curState = stShop
+			}
+		case stShop:
+			if a.Kind == "tap" {
+				curState = stSearch
+			}
+		case stSearch:
+			if a.Kind == "type" && a.Text == "fone bluetooth" {
+				curState = stSearchText
+			}
+		case stSearchText:
+			if a.Kind == "key" && a.Text == "enter" {
+				curState = stGrid
+			}
+		case stGrid:
+			if a.Kind == "tap" {
+				itemIdx++
+				if itemIdx == 1 {
+					curState = stProduct1
+				} else {
+					curState = stProduct2
+				}
+			}
+		case stProduct1:
+			if a.Kind == "tap" {
+				curState = stShare1
+			} else if a.Kind == "key" && a.Text == "back" {
+				curState = stGrid
+			}
+		case stShare1:
+			if a.Kind == "tap" {
+				setClip = "https://vt.tiktok.com/ZSMitem1/"
+				curState = stProduct1
+			}
+		case stProduct2:
+			if a.Kind == "tap" {
+				curState = stShare2
+			} else if a.Kind == "key" && a.Text == "back" {
+				curState = stGrid
+			}
+		case stShare2:
+			if a.Kind == "tap" {
+				setClip = "https://vt.tiktok.com/ZSMitem2/"
+				curState = stProduct2
+			}
+		}
+		nextScr := screenFor(curState)
+		mu.Unlock()
+		if setClip != "" {
+			_ = fakeDev.SetClipboard(context.Background(), setClip)
+		}
+		fakeDev.SetScreen(nextScr)
+	})
+
+	// Mock JEV server responding based on current simulated screen.
+	jevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			Questions map[string]struct {
+				Type string `json:"type"`
+			} `json:"questions"`
+		}
+		_ = json.Unmarshal(body, &req)
+
+		mu.Lock()
+		st := curState
+		mu.Unlock()
+
+		ans := make(map[string]any)
+		addDefaultBase := func(page string, shareOpen bool) {
+			ans["page"] = map[string]any{"type": "choice", "choice": page, "confidence": 0.96, "probabilities": map[string]float64{page: 0.96}}
+			ans["popup"] = map[string]any{"type": "noul", "noul": 0.02}
+			so := 0.01
+			if shareOpen {
+				so = 0.97
+			}
+			ans["share_open"] = map[string]any{"type": "noul", "noul": so}
+			ans["no_results"] = map[string]any{"type": "noul", "noul": 0.01}
+			ans["popup_close"] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.1, "bottom": 0.14, "left": 0.85, "right": 0.9}, "confidence": 0.05}
+			ans["loading"] = map[string]any{"type": "noul", "noul": 0.01}
+			hf := 0.02
+			if page == "video_feed" {
+				hf = 0.95
+			}
+			ans["home_feed"] = map[string]any{"type": "noul", "noul": hf}
+			ans["consent_dialog"] = map[string]any{"type": "noul", "noul": 0.01}
+		}
+
+		if _, isCrop := req.Questions["risky"]; isCrop {
+			ans["risky"] = map[string]any{"type": "noul", "noul": 0.03}
+			if _, hasConfirm := req.Questions["confirm"]; hasConfirm {
+				ans["confirm"] = map[string]any{"type": "noul", "noul": 0.95}
+			}
+		} else {
+			var pageName string
+			var shareOpen bool
+			switch st {
+			case stFeed:
+				pageName = "video_feed"
+			case stShop:
+				pageName = "shop_home"
+			case stSearch, stSearchText:
+				pageName = "search_input"
+			case stGrid:
+				pageName = "results_grid"
+			case stProduct1, stProduct2:
+				pageName = "product_detail"
+			case stShare1, stShare2:
+				pageName = "product_detail"
+				shareOpen = true
+			}
+			addDefaultBase(pageName, shareOpen)
+
+			for qName, qSpec := range req.Questions {
+				if _, already := ans[qName]; already {
+					continue
+				}
+				switch qName {
+				case "shop_tab_present":
+					v := 0.05
+					if st == stFeed {
+						v = 0.95
+					}
+					ans[qName] = map[string]any{"type": "noul", "noul": v}
+				case "shop_tab":
+					conf := 0.1
+					if st == stFeed {
+						conf = 0.9
+					}
+					ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.03, "bottom": 0.07, "left": 0.35, "right": 0.48}, "confidence": conf}
+				case "shop_search_present":
+					v := 0.02
+					if st == stShop {
+						v = 0.96
+					}
+					ans[qName] = map[string]any{"type": "noul", "noul": v}
+				case "shop_search":
+					conf := 0.05
+					if st == stShop {
+						conf = 0.93
+					}
+					ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.05, "bottom": 0.09, "left": 0.1, "right": 0.85}, "confidence": conf}
+				case "field_has_keyword":
+					v := 0.02
+					if st == stSearchText || st == stGrid {
+						v = 0.96
+					}
+					ans[qName] = map[string]any{"type": "noul", "noul": v}
+				case "search_button_present":
+					ans[qName] = map[string]any{"type": "noul", "noul": 0.95}
+				case "search_button":
+					ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.05, "bottom": 0.09, "left": 0.8, "right": 0.95}, "confidence": 0.91}
+				case "top_left_price":
+					ans[qName] = map[string]any{"type": "noul", "noul": 0.96}
+				case "top_left_sold":
+					ans[qName] = map[string]any{"type": "noul", "noul": 0.91}
+				case "top_left_live", "top_left_ad":
+					ans[qName] = map[string]any{"type": "noul", "noul": 0.02}
+				case "top_left_card":
+					ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.25, "bottom": 0.55, "left": 0.04, "right": 0.48}, "confidence": 0.88}
+				case "top_right_price":
+					ans[qName] = map[string]any{"type": "noul", "noul": 0.94}
+				case "top_right_sold", "top_right_live":
+					ans[qName] = map[string]any{"type": "noul", "noul": 0.02}
+				case "top_right_ad":
+					ans[qName] = map[string]any{"type": "noul", "noul": 0.90}
+				case "top_right_card":
+					ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.25, "bottom": 0.55, "left": 0.04, "right": 0.48}, "confidence": 0.05}
+				case "share_icon_present":
+					ans[qName] = map[string]any{"type": "noul", "noul": 0.95}
+				case "share_icon":
+					ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.04, "bottom": 0.08, "left": 0.78, "right": 0.86}, "confidence": 0.92}
+				case "copy_link_present":
+					cp := 0.02
+					if shareOpen {
+						cp = 0.96
+					}
+					ans[qName] = map[string]any{"type": "noul", "noul": cp}
+				case "copy_link":
+					ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.76, "bottom": 0.82, "left": 0.08, "right": 0.25}, "confidence": 0.9}
+				case "relevant":
+					ans[qName] = map[string]any{"type": "noul", "noul": 0.93}
+				case "product_sheet":
+					ans[qName] = map[string]any{"type": "noul", "noul": 0.03}
+				case "sheet_share_icon":
+					ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.3, "bottom": 0.34, "left": 0.7, "right": 0.75}, "confidence": 0.1}
+				case "sheet_cart_icon":
+					ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.3, "bottom": 0.34, "left": 0.81, "right": 0.86}, "confidence": 0.1}
+				default:
+					if qSpec.Type == "box" {
+						ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.6, "bottom": 0.9, "left": 0.1, "right": 0.4}, "confidence": 0.05}
+					} else {
+						ans[qName] = map[string]any{"type": "noul", "noul": 0.01}
+					}
+				}
+			}
+		}
+
+		respBytes, _ := json.Marshal(map[string]any{
+			"model":   "jev-preview",
+			"answers": ans,
+			"usage":   map[string]int{"input_tokens": 50, "output_tokens": 10},
+		})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(respBytes)
+	}))
+	defer jevSrv.Close()
+
+	jevClient, err := NewJevClient(JevConfig{
+		Primary: JevEndpoint{BaseURL: jevSrv.URL, APIKey: "test-key"},
+		Model:   "jev-preview",
+	})
+	if err != nil {
+		t.Fatalf("NewJevClient: %v", err)
+	}
+
+	linkRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.String() {
+		case "https://vt.tiktok.com/ZSMitem1/":
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     http.Header{"Location": []string{"https://www.tiktok.com/view/product/1729482716253647581?user_id=u1"}},
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		case "https://vt.tiktok.com/ZSMitem2/":
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     http.Header{"Location": []string{"https://shop.tiktok.com/view/product/1729482716253647582?sec_user_id=s2&og_info=og2"}},
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		default:
+			return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader(""))}, nil
+		}
+	})
+
+	runDir := filepath.Join(t.TempDir(), "run-items")
+	out, err := RunTikTokShopLinks(context.Background(), FlowOptions{
+		Serial: "SER-001",
+		Device: dev,
+		Jev:    jevClient,
+		LinkResolver: &LinkResolver{
+			Transport: linkRT,
+			Backoff:   []time.Duration{time.Millisecond},
+		},
+		RunDir: runDir,
+		Sleep:  func(context.Context, time.Duration) error { return nil },
+	}, TiktokShopLinksParams{
+		Keyword:    "fone bluetooth",
+		Count:      2,
+		MaxScrolls: 4,
+	})
+	if err != nil {
+		t.Fatalf("RunTikTokShopLinks failed: %v", err)
+	}
+	if !out.Success || out.Status != StatusDone {
+		t.Fatalf("unexpected run status: status=%s success=%v reason=%q", out.Status, out.Success, out.Reason)
+	}
+	if dev.stopCalls.Load() != 1 {
+		t.Fatalf("StopApp calls = %d, want 1 for LaunchRestart", dev.stopCalls.Load())
+	}
+	// Verify no double Observe: one Observe per step!
+	if int(dev.observeCalls.Load()) != out.Steps {
+		t.Fatalf("Observe calls (%d) != steps (%d): possible double observe", dev.observeCalls.Load(), out.Steps)
+	}
+
+	res, ok := out.Result.(*TiktokShopLinksResult)
+	if !ok {
+		t.Fatalf("unexpected Result type: %T", out.Result)
+	}
+	if res.NoResults || len(res.Items) != 2 || len(res.Links) != 2 || len(res.ProductIDs) != 2 {
+		t.Fatalf("unexpected result counts: %+v", res)
+	}
+	if res.Items[0].ProductID != "1729482716253647581" || res.Items[0].FinalURL != "https://www.tiktok.com/view/product/1729482716253647581" {
+		t.Fatalf("unexpected item 0: %+v", res.Items[0])
+	}
+	if res.Items[1].ProductID != "1729482716253647582" || res.Items[1].FinalURL != "https://www.tiktok.com/view/product/1729482716253647582" || !res.Items[1].Ad {
+		t.Fatalf("unexpected item 1: %+v", res.Items[1])
+	}
+	if res.Items[0].ProductScreenshot.Step < 1 || res.Items[1].ProductScreenshot.Step < 1 {
+		t.Fatalf("invalid screenshot step index: %+v / %+v", res.Items[0].ProductScreenshot, res.Items[1].ProductScreenshot)
+	}
+	if out.CoordSources.Tree == 0 || out.CoordSources.JevBox == 0 || out.CoordSources.JevBoxMirrored == 0 {
+		t.Fatalf("expected tree, jev_box, and jev_box_mirrored coordSources, got %+v", out.CoordSources)
+	}
+
+	// Verify report.json on disk matches RunOutput schema with no null slices.
+	reportRaw, err := os.ReadFile(filepath.Join(runDir, "report.json"))
+	if err != nil {
+		t.Fatalf("read report.json: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(reportRaw, &parsed); err != nil {
+		t.Fatalf("unmarshal report.json: %v", err)
+	}
+	if parsed["version"] != float64(1) || parsed["status"] != "done" || parsed["success"] != true {
+		t.Fatalf("unexpected report.json header: %v", parsed)
+	}
+	resJSON := parsed["result"].(map[string]any)
+	for _, sliceKey := range []string{"links", "productIds", "items", "duplicates", "unresolved"} {
+		if _, isArr := resJSON[sliceKey].([]any); !isArr {
+			t.Fatalf("result.%s is not a JSON array: %T", sliceKey, resJSON[sliceKey])
+		}
+	}
+}
+
+func TestTikTokShopLinksNoResults(t *testing.T) {
+	var mu sync.Mutex
+	stage := "search_empty"
+
+	fakeDev := fake.NewDevice("SER-002", "Pixel")
+	setSearchScreen := func(content string) {
+		fakeDev.SetScreen(&screen.Screen{
+			Width: 1080, Height: 2400, Orientation: "portrait", Keyboard: true,
+			App: screen.App{ID: TikTokPackage, Name: "TikTok"},
+			Elements: []screen.Element{
+				{Ref: 1, Role: screen.RoleInput, Label: content, Content: content, Hint: "Search", Bounds: screen.Rect{X: 100, Y: 120, W: 700, H: 100}},
+			},
+		})
+	}
+	setSearchScreen("")
+	fakeDev.OnInput(func(a fake.Action) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case a.Kind == "type" && a.Text == "nonexistent xyz":
+			stage = "search_typed"
+			setSearchScreen("nonexistent xyz")
+		case a.Kind == "key" && a.Text == "enter" && stage == "search_typed":
+			stage = "no_results"
+			fakeDev.SetScreen(&screen.Screen{
+				Width: 1080, Height: 2400, Orientation: "portrait",
+				App: screen.App{ID: TikTokPackage, Name: "TikTok"},
+				Elements: []screen.Element{
+					{Ref: 2, Role: screen.RoleText, Label: "No results found", Bounds: screen.Rect{X: 200, Y: 900, W: 680, H: 80}},
+				},
+			})
+		}
+	})
+
+	jevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Questions map[string]struct {
+				Type string `json:"type"`
+			} `json:"questions"`
+		}
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &req)
+
+		mu.Lock()
+		st := stage
+		mu.Unlock()
+
+		ans := make(map[string]any)
+		for qName, qSpec := range req.Questions {
+			switch qName {
+			case "page":
+				choice := "search_input"
+				if st == "no_results" {
+					choice = "no_results"
+				}
+				ans[qName] = map[string]any{"type": "choice", "choice": choice, "confidence": 0.97, "probabilities": map[string]float64{choice: 0.97}}
+			case "no_results":
+				v := 0.01
+				if st == "no_results" {
+					v = 0.98
+				}
+				ans[qName] = map[string]any{"type": "noul", "noul": v}
+			case "field_has_keyword":
+				v := 0.01
+				if st == "search_typed" {
+					v = 0.96
+				}
+				ans[qName] = map[string]any{"type": "noul", "noul": v}
+			default:
+				if qSpec.Type == "box" {
+					ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.05, "bottom": 0.09, "left": 0.1, "right": 0.8}, "confidence": 0.1}
+				} else {
+					ans[qName] = map[string]any{"type": "noul", "noul": 0.01}
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"model": "jev-preview", "answers": ans})
+	}))
+	defer jevSrv.Close()
+
+	jevClient, err := NewJevClient(JevConfig{
+		Primary: JevEndpoint{BaseURL: jevSrv.URL, APIKey: "test-key"},
+	})
+	if err != nil {
+		t.Fatalf("NewJevClient: %v", err)
+	}
+
+	runDir := filepath.Join(t.TempDir(), "run-no-results")
+	out, err := RunTikTokShopLinks(context.Background(), FlowOptions{
+		Serial:     "SER-002",
+		Device:     fakeDev,
+		Jev:        jevClient,
+		LaunchMode: LaunchIfNeeded,
+		RunDir:     runDir,
+		Sleep:      func(context.Context, time.Duration) error { return nil },
+	}, DefaultTiktokShopLinksParams("nonexistent xyz"))
+	if err != nil {
+		t.Fatalf("RunTikTokShopLinks failed: %v", err)
+	}
+	if !out.Success || out.Status != StatusDone {
+		t.Fatalf("expected done/success, got status=%s success=%v reason=%q", out.Status, out.Success, out.Reason)
+	}
+	res := out.Result.(*TiktokShopLinksResult)
+	if !res.NoResults || len(res.Items) != 0 || res.SearchEpochs != 1 {
+		t.Fatalf("unexpected noResults payload: %+v", res)
+	}
+}
+
+func TestTikTokConsentDialogNeedsHuman(t *testing.T) {
+	fakeDev := fake.NewDevice("SER-003", "Pixel")
+	fakeDev.SetScreen(&screen.Screen{
+		Width: 1080, Height: 2400, Orientation: "portrait",
+		App: screen.App{ID: TikTokPackage, Name: "TikTok"},
+		Elements: []screen.Element{
+			{Ref: 1, Role: screen.RoleText, Label: "We updated our Terms of Service. By continuing to use TikTok you agree.", Bounds: screen.Rect{X: 100, Y: 900, W: 880, H: 150}},
+			{Ref: 2, Role: screen.RoleButton, Label: "Got it", Bounds: screen.Rect{X: 400, Y: 1300, W: 280, H: 90}},
+		},
+	})
+
+	jevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resp := map[string]any{
+			"model": "jev-preview",
+			"answers": map[string]any{
+				"page":                map[string]any{"type": "choice", "choice": "other", "confidence": 0.9, "probabilities": map[string]float64{"other": 0.9}},
+				"popup":               map[string]any{"type": "noul", "noul": 0.9},
+				"share_open":          map[string]any{"type": "noul", "noul": 0.01},
+				"no_results":          map[string]any{"type": "noul", "noul": 0.01},
+				"popup_close":         map[string]any{"type": "box", "box": map[string]float64{"top": 0.1, "bottom": 0.14, "left": 0.85, "right": 0.9}, "confidence": 0.1},
+				"loading":             map[string]any{"type": "noul", "noul": 0.01},
+				"home_feed":           map[string]any{"type": "noul", "noul": 0.01},
+				"shop_tab_present":    map[string]any{"type": "noul", "noul": 0.01},
+				"shop_tab":            map[string]any{"type": "box", "box": map[string]float64{"top": 0.03, "bottom": 0.07, "left": 0.35, "right": 0.48}, "confidence": 0.01},
+				"shop_search_present": map[string]any{"type": "noul", "noul": 0.01},
+				"shop_search":         map[string]any{"type": "box", "box": map[string]float64{"top": 0.05, "bottom": 0.09, "left": 0.1, "right": 0.8}, "confidence": 0.01},
+				"consent_dialog":      map[string]any{"type": "noul", "noul": 0.95},
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer jevSrv.Close()
+
+	jevClient, err := NewJevClient(JevConfig{Primary: JevEndpoint{BaseURL: jevSrv.URL, APIKey: "test-key"}})
+	if err != nil {
+		t.Fatalf("NewJevClient: %v", err)
+	}
+
+	out, err := RunTikTokShopLinks(context.Background(), FlowOptions{
+		Serial:     "SER-003",
+		Device:     fakeDev,
+		Jev:        jevClient,
+		LaunchMode: LaunchNever,
+		RunDir:     t.TempDir(),
+		Sleep:      func(context.Context, time.Duration) error { return nil },
+	}, DefaultTiktokShopLinksParams("fone"))
+	if err != nil {
+		t.Fatalf("RunTikTokShopLinks error: %v", err)
+	}
+	if out.Success || out.Status != StatusFailed || !strings.HasPrefix(out.Reason, ConsentNeedsHuman) {
+		t.Fatalf("expected consent_dialog_needs_human failure, got status=%s success=%v reason=%q", out.Status, out.Success, out.Reason)
+	}
+	if out.Consent == nil || !out.Consent.Present {
+		t.Fatalf("expected ConsentStop metadata, got %+v", out.Consent)
+	}
+	for _, act := range fakeDev.Actions() {
+		if act.Kind == "tap" {
+			t.Fatalf("expected zero taps on consent screen, got tap %+v", act)
+		}
+	}
+}
+
+func TestTikTokPopupLiveRoomSheetAndMaxScrolls(t *testing.T) {
+	t.Run("popup_close_and_live_room_exit", func(t *testing.T) {
+		var mu sync.Mutex
+		stage := "popup"
+		fakeDev := fake.NewDevice("SER-004", "Pixel")
+		setScr := func(s string) {
+			el := []screen.Element{}
+			switch s {
+			case "popup":
+				el = []screen.Element{
+					{Ref: 1, Role: screen.RoleButton, Label: "Close", Bounds: screen.Rect{X: 900, Y: 250, W: 70, H: 70}},
+				}
+			case "live":
+				el = []screen.Element{
+					{Ref: 2, Role: screen.RoleText, Label: "LIVE host", Bounds: screen.Rect{X: 50, Y: 100, W: 300, H: 60}},
+				}
+			case "no_results":
+				el = []screen.Element{
+					{Ref: 3, Role: screen.RoleText, Label: "No results found", Bounds: screen.Rect{X: 200, Y: 900, W: 600, H: 80}},
+				}
+			}
+			fakeDev.SetScreen(&screen.Screen{
+				Width: 1080, Height: 2400, Orientation: "portrait",
+				App:      screen.App{ID: TikTokPackage, Name: "TikTok"},
+				Elements: el,
+			})
+		}
+		setScr(stage)
+		fakeDev.OnInput(func(a fake.Action) {
+			mu.Lock()
+			if stage == "popup" && a.Kind == "tap" {
+				stage = "live"
+			} else if stage == "live" && a.Kind == "key" && a.Text == "back" {
+				stage = "no_results"
+			}
+			next := stage
+			mu.Unlock()
+			setScr(next)
+		})
+
+		jevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Questions map[string]struct {
+					Type string `json:"type"`
+				} `json:"questions"`
+			}
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &req)
+			mu.Lock()
+			st := stage
+			mu.Unlock()
+
+			ans := make(map[string]any)
+			for qName, qSpec := range req.Questions {
+				switch qName {
+				case "page":
+					ch := "results_grid"
+					if st == "live" {
+						ch = "live_room"
+					} else if st == "no_results" {
+						ch = "no_results"
+					}
+					ans[qName] = map[string]any{"type": "choice", "choice": ch, "confidence": 0.96, "probabilities": map[string]float64{ch: 0.96}}
+				case "popup":
+					v := 0.01
+					if st == "popup" {
+						v = 0.96
+					}
+					ans[qName] = map[string]any{"type": "noul", "noul": v}
+				case "popup_close":
+					ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.10, "bottom": 0.14, "left": 0.83, "right": 0.90}, "confidence": 0.92}
+				case "no_results":
+					v := 0.01
+					if st == "no_results" {
+						v = 0.97
+					}
+					ans[qName] = map[string]any{"type": "noul", "noul": v}
+				default:
+					if qSpec.Type == "box" {
+						ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.2, "bottom": 0.5, "left": 0.1, "right": 0.4}, "confidence": 0.1}
+					} else {
+						ans[qName] = map[string]any{"type": "noul", "noul": 0.01}
+					}
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"model": "jev-preview", "answers": ans})
+		}))
+		defer jevSrv.Close()
+
+		jevClient, _ := NewJevClient(JevConfig{Primary: JevEndpoint{BaseURL: jevSrv.URL, APIKey: "k"}})
+		out, err := RunTikTokShopLinks(context.Background(), FlowOptions{
+			Serial:     "SER-004",
+			Device:     fakeDev,
+			Jev:        jevClient,
+			LaunchMode: LaunchNever,
+			RunDir:     t.TempDir(),
+			Sleep:      func(context.Context, time.Duration) error { return nil },
+		}, DefaultTiktokShopLinksParams("fone"))
+		if err != nil {
+			t.Fatalf("RunTikTokShopLinks: %v", err)
+		}
+		if !out.Success {
+			t.Fatalf("expected success, got %s: %s", out.Status, out.Reason)
+		}
+		res := out.Result.(*TiktokShopLinksResult)
+		if res.LiveRoomEntries != 1 || !res.NoResults {
+			t.Fatalf("expected LiveRoomEntries=1 and NoResults=true, got %+v", res)
+		}
+	})
+
+	t.Run("sheet_share_derived_and_max_scrolls", func(t *testing.T) {
+		var mu sync.Mutex
+		stage := "search"
+		fakeDev := fake.NewDevice("SER-005", "Pixel")
+		setScr := func(s string) {
+			el := []screen.Element{}
+			if s == "search" {
+				el = []screen.Element{{Ref: 1, Role: screen.RoleInput, Label: "Search", Hint: "Search", Bounds: screen.Rect{X: 100, Y: 120, W: 700, H: 100}}}
+			} else if s == "search_typed" {
+				el = []screen.Element{{Ref: 1, Role: screen.RoleInput, Label: "fone", Content: "fone", Hint: "Search", Bounds: screen.Rect{X: 100, Y: 120, W: 700, H: 100}}}
+			}
+			fakeDev.SetScreen(&screen.Screen{
+				Width: 1080, Height: 2400, Orientation: "portrait",
+				App:      screen.App{ID: TikTokPackage, Name: "TikTok"},
+				Elements: el,
+			})
+		}
+		setScr(stage)
+		fakeDev.OnInput(func(a fake.Action) {
+			if a.Kind == "set_clipboard" {
+				return
+			}
+			var setClip string
+			mu.Lock()
+			switch stage {
+			case "search":
+				if a.Kind == "type" && a.Text == "fone" {
+					stage = "search_typed"
+				}
+			case "search_typed":
+				if a.Kind == "key" && a.Text == "enter" {
+					stage = "grid"
+				}
+			case "grid":
+				if a.Kind == "tap" {
+					stage = "sheet"
+				}
+			case "sheet":
+				if a.Kind == "tap" {
+					stage = "share"
+				}
+			case "share":
+				if a.Kind == "tap" {
+					setClip = "https://vt.tiktok.com/ZSMsheet1/"
+					stage = "sheet"
+				} else if a.Kind == "key" && a.Text == "back" {
+					stage = "grid"
+				}
+			}
+			if stage == "sheet" && a.Kind == "key" && a.Text == "back" {
+				stage = "grid"
+			}
+			next := stage
+			mu.Unlock()
+			if setClip != "" {
+				_ = fakeDev.SetClipboard(context.Background(), setClip)
+			}
+			setScr(next)
+		})
+
+		jevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Questions map[string]struct {
+					Type string `json:"type"`
+				} `json:"questions"`
+			}
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &req)
+			mu.Lock()
+			st := stage
+			mu.Unlock()
+
+			ans := make(map[string]any)
+			if _, isCrop := req.Questions["risky"]; isCrop {
+				ans["risky"] = map[string]any{"type": "noul", "noul": 0.02}
+				ans["confirm"] = map[string]any{"type": "noul", "noul": 0.94}
+			} else {
+				for qName, qSpec := range req.Questions {
+					switch qName {
+					case "page":
+						ch := "results_grid"
+						if st == "search" || st == "search_typed" {
+							ch = "search_input"
+						} else if st == "sheet" || st == "share" {
+							ch = "product_detail"
+						}
+						ans[qName] = map[string]any{"type": "choice", "choice": ch, "confidence": 0.96, "probabilities": map[string]float64{ch: 0.96}}
+					case "field_has_keyword":
+						v := 0.01
+						if st == "search_typed" || st == "grid" {
+							v = 0.96
+						}
+						ans[qName] = map[string]any{"type": "noul", "noul": v}
+					case "share_open":
+						v := 0.01
+						if st == "share" {
+							v = 0.96
+						}
+						ans[qName] = map[string]any{"type": "noul", "noul": v}
+					case "product_sheet":
+						ans[qName] = map[string]any{"type": "noul", "noul": 0.95}
+					case "sheet_share_icon":
+						// Low confidence so sheetShareCandidates derives share from sheet_cart_icon - 0.11!
+						ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.30, "bottom": 0.34, "left": 0.70, "right": 0.74}, "confidence": 0.05}
+					case "sheet_cart_icon":
+						ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.30, "bottom": 0.34, "left": 0.80, "right": 0.86}, "confidence": 0.90}
+					case "copy_link_present":
+						v := 0.01
+						if st == "share" {
+							v = 0.95
+						}
+						ans[qName] = map[string]any{"type": "noul", "noul": v}
+					case "copy_link":
+						ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.75, "bottom": 0.82, "left": 0.08, "right": 0.25}, "confidence": 0.90}
+					case "top_left_price":
+						ans[qName] = map[string]any{"type": "noul", "noul": 0.95}
+					case "top_left_card":
+						ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.25, "bottom": 0.55, "left": 0.05, "right": 0.45}, "confidence": 0.90}
+					default:
+						if qSpec.Type == "box" {
+							ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.6, "bottom": 0.9, "left": 0.1, "right": 0.4}, "confidence": 0.05}
+						} else {
+							ans[qName] = map[string]any{"type": "noul", "noul": 0.01}
+						}
+					}
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"model": "jev-preview", "answers": ans})
+		}))
+		defer jevSrv.Close()
+
+		linkRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     http.Header{"Location": []string{"https://www.tiktok.com/view/product/1729482716253647599"}},
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		})
+
+		jevClient, _ := NewJevClient(JevConfig{Primary: JevEndpoint{BaseURL: jevSrv.URL, APIKey: "k"}})
+		// Ask for 2 items with only 1 card and MaxScrolls: 0 -> collects 1 item then hits maxScrolls!
+		out, err := RunTikTokShopLinks(context.Background(), FlowOptions{
+			Serial:       "SER-005",
+			Device:       fakeDev,
+			Jev:          jevClient,
+			LinkResolver: &LinkResolver{Transport: linkRT, Backoff: []time.Duration{time.Millisecond}},
+			LaunchMode:   LaunchNever,
+			RunDir:       t.TempDir(),
+			Sleep:        func(context.Context, time.Duration) error { return nil },
+		}, TiktokShopLinksParams{Keyword: "fone", Count: 2, MaxScrolls: 0})
+		if err != nil {
+			t.Fatalf("RunTikTokShopLinks: %v", err)
+		}
+		if out.Success || out.Status != StatusFailed || !strings.Contains(out.Reason, "0 scrolls") {
+			for _, st := range out.StepLog {
+				t.Logf("step %d goal=%s decision=%q actions=%v", st.Index, st.Goal, st.Decision, st.Actions)
+			}
+			t.Fatalf("expected maxScrolls failure, got status=%s success=%v reason=%q", out.Status, out.Success, out.Reason)
+		}
+		if out.CoordSources.Derived == 0 {
+			t.Fatalf("expected derived coordSource from sheet cart offset, got %+v", out.CoordSources)
+		}
+		res := out.Result.(*TiktokShopLinksResult)
+		if len(res.Items) != 1 || !res.Items[0].Sheet {
+			t.Fatalf("expected 1 sheet item in partial result, got %+v", res.Items)
+		}
+	})
+}
