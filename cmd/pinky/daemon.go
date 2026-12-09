@@ -325,18 +325,27 @@ func expandAllowedAgents(names []string) []string {
 	if len(names) == 0 {
 		return nil
 	}
-	out := make([]string, 0, len(names)*2)
+	out := make([]string, 0, len(names)*4)
+	add := func(s string) {
+		if s == "" {
+			return
+		}
+		if !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+		remote := s + mcp.RemoteSuffix
+		if !slices.Contains(out, remote) {
+			out = append(out, remote)
+		}
+	}
 	for _, name := range names {
 		name = strings.TrimSpace(name)
 		if name == "" {
 			continue
 		}
-		if !slices.Contains(out, name) {
-			out = append(out, name)
-		}
-		remote := name + mcp.RemoteSuffix
-		if !slices.Contains(out, remote) {
-			out = append(out, remote)
+		add(name)
+		if disp := strings.TrimSpace(mcp.DisplayName(name, "")); disp != "" {
+			add(disp)
 		}
 	}
 	return out
