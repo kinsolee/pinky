@@ -124,7 +124,7 @@ func TestToolList(t *testing.T) {
 	}
 	want := []string{"phone_connect", "phone_release", "phone_observe", "phone_tap", "phone_type", "phone_swipe", "phone_pinch", "phone_drag", "phone_key",
 		"phone_launch", "phone_apps", "phone_batch", "phone_read_list", "phone_wait_for", "phone_files", "phone_app",
-		"phone_logs", "phone_traffic", "phone_device", "phone_request_approval", "phone_handoff", "phone_clipboard",
+		"phone_logs", "phone_traffic", "phone_device", "phone_request_approval", "phone_handoff", "phone_clipboard", "phone_flow_run",
 		"phone_task_run", "phone_task_status", "phone_task_wait", "phone_task_steer", "phone_task_cancel", "phone_task_list"}
 	got := map[string]*sdk.Tool{}
 	for _, tool := range res.Tools {
@@ -519,6 +519,10 @@ func TestSettleMS(t *testing.T) {
 	}
 	acting := map[string]bool{"phone_tap": true, "phone_type": true, "phone_swipe": true, "phone_pinch": true, "phone_drag": true, "phone_key": true, "phone_launch": true, "phone_batch": true}
 	for _, tool := range res.Tools {
+		if tool.Name == "phone_flow_run" {
+			// phone_flow_run has its own flow settle_ms (default 450 ms), not actionArgs.settle_ms.
+			continue
+		}
 		schema, _ := json.Marshal(tool.InputSchema)
 		has := strings.Contains(string(schema), `"settle_ms":{`)
 		if has != acting[tool.Name] {
@@ -694,16 +698,16 @@ func TestPhoneClipboardAndObserveMeta(t *testing.T) {
 	_, metaLine, _ := strings.Cut(obsMeta, "\nmeta: ")
 	metaLine, _, _ = strings.Cut(metaLine, "\n")
 	var parsed struct {
-		Width    int `json:"width"`
-		Height   int `json:"height"`
+		Width    int                       `json:"width"`
+		Height   int                       `json:"height"`
 		App      struct{ ID, Name string } `json:"app"`
 		Elements []struct {
-			Ref    int      `json:"ref"`
-			Role   string   `json:"role"`
-			Label  string   `json:"label"`
-			ID     string   `json:"id"`
+			Ref    int                      `json:"ref"`
+			Role   string                   `json:"role"`
+			Label  string                   `json:"label"`
+			ID     string                   `json:"id"`
 			Bounds struct{ X, Y, W, H int } `json:"bounds"`
-			States []string `json:"states"`
+			States []string                 `json:"states"`
 		} `json:"elements"`
 	}
 	if err := json.Unmarshal([]byte(metaLine), &parsed); err != nil {
@@ -722,5 +726,40 @@ func TestPhoneClipboardAndObserveMeta(t *testing.T) {
 	r, isErr := c.call(t, "phone_clipboard", map[string]any{"action": "read"})
 	if isErr || !strings.Contains(r, `clipboard: "https://vt.tiktok.com/ZSMcpTest/"`) {
 		t.Fatalf("clipboard read:\n%s", r)
+	}
+}
+
+func TestPhoneFlowRunOverMCP(t *testing.T) {
+	h := newHarness(t)
+	c := h.connect(t, "claude-code")
+
+	// Unknown flow is rejected by schema enum; blank keyword reaches RunFlow and returns invalid_argument.
+	c.call(t, "phone_connect", map[string]any{"task": "Flow over MCP"})
+	if bad, isErr := c.call(t, "phone_flow_run", map[string]any{"flow": "unknown", "keyword": "fone"}); !isErr || !strings.Contains(bad, "tiktok-shop-links") {
+		t.Fatalf("expected schema rejection for unknown flow, got:\n%s", bad)
+	}
+	if bad, isErr := c.call(t, "phone_flow_run", map[string]any{"flow": "tiktok-shop-links", "keyword": "  "}); !isErr || !strings.Contains(bad, "invalid_argument") {
+		t.Fatalf("expected invalid_argument for blank keyword, got:\n%s", bad)
+	}
+
+	// Render check for Result.Flow.
+	res := render(&gateway.Result{
+		Status:     gateway.StatusSettled,
+		DeviceName: "Pixel 9",
+		Message:    "Flow tiktok-shop-links done: 0 item(s) collected in 1 step(s).",
+		Flow: &gateway.FlowResult{
+			Flow:       "tiktok-shop-links",
+			Playbook:   "tiktok-shop-links",
+			Status:     "done",
+			Success:    true,
+			Keyword:    "fone",
+			Steps:      1,
+			Links:      []string{},
+			ProductIDs: []string{},
+		},
+	})
+	text := res.Content[0].(*sdk.TextContent).Text
+	if !strings.Contains(text, "flow: tiktok-shop-links · flow_status: done · items: 0") || !strings.Contains(text, "\nflow: {") {
+		t.Fatalf("unexpected rendered flow result:\n%s", text)
 	}
 }

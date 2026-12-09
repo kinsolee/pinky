@@ -120,6 +120,8 @@ func dispatch(cmd string, args []string) error {
 		return runMCP(args)
 	case "devices":
 		return runDevices(args)
+	case "flow":
+		return runFlow(args)
 	case "task":
 		return runTask(args)
 	case "companion":
@@ -179,6 +181,8 @@ Commands:
   mcp       run the MCP server on stdio (agents launch this); starts the
             gateway when none is running, unless you quit Pinky
   devices   list connected phones
+  flow tiktok-shop-links [flags]
+            run a native automation flow directly on a connected phone
   task run|status|steer|cancel|list
             hand Ask Pinky a task from a shell and follow it, as an agent
             named "Pinky CLI" or -as name ("pinkyctl task help")

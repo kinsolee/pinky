@@ -74,6 +74,11 @@ func StatusLine(res *gateway.Result) string {
 			parts = append(parts, "partial: true")
 		}
 	}
+	if res.Flow != nil {
+		parts = append(parts, "flow: "+res.Flow.Flow)
+		parts = append(parts, "flow_status: "+string(res.Flow.Status))
+		parts = append(parts, fmt.Sprintf("items: %d", len(res.Flow.Items)))
+	}
 	if !res.Full && res.Screen != nil && len(res.Diff) == 0 && len(res.Steps) == 0 && !res.Early {
 		// After a read that settle_ms made early, the action may not have
 		// shown yet: "no change" could make the agent repeat it.
@@ -109,6 +114,11 @@ func writeResult(b *strings.Builder, res *gateway.Result, indent string) {
 	if res.ClipboardRead {
 		if raw, err := json.Marshal(res.Clipboard); err == nil {
 			line("clipboard: " + string(raw))
+		}
+	}
+	if res.Flow != nil {
+		if raw, err := json.Marshal(res.Flow); err == nil {
+			line("flow: " + string(raw))
 		}
 	}
 	for i, st := range res.Steps {

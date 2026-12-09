@@ -130,21 +130,22 @@ type Result struct {
 	Matched    *bool  // phone_wait_for, and phone_batch's wait_for steps and swipes with until
 	// Skipped: a phone_batch step whose condition the screen did not meet,
 	// so it did nothing; Message says why.
-	Skipped    bool
-	Apps       []driver.App
-	Screenshot image.Image
-	Steps      []*Result // phone_batch, one per step that ran
-	Scan       *ScanView // phone_read_list
-	Task       string    // phone_connect: the task id
-	Folder     string    // phone_files: the folder on the computer
-	Files      []FileView
-	Saved      []SavedFile  // files written for the agent on Pinky's computer (save.go)
-	Log        string       // phone_logs: the log lines or crash reports, as text
+	Skipped       bool
+	Apps          []driver.App
+	Screenshot    image.Image
+	Steps         []*Result // phone_batch, one per step that ran
+	Scan          *ScanView // phone_read_list
+	Task          string    // phone_connect: the task id
+	Folder        string    // phone_files: the folder on the computer
+	Files         []FileView
+	Saved         []SavedFile  // files written for the agent on Pinky's computer (save.go)
+	Log           string       // phone_logs: the log lines or crash reports, as text
 	Switches      []SwitchView // phone_device
 	About         *PhoneAbout  // phone_device's read: the phone's model, system, battery and storage
 	ClipboardRead bool         // phone_clipboard: true when action is read
 	Clipboard     string       // phone_clipboard: clipboard text on read
 	IncludeMeta   bool         // phone_observe: include structured screen/element metadata line
+	Flow          *FlowResult  // phone_flow_run: structured flow summary and items
 
 	// outOfTime: the call's budget ran out before the screen could be
 	// read (outOfTimeBeforeAction, outOfTimeAfterAction).

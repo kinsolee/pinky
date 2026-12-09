@@ -322,6 +322,21 @@ type clipboardIn struct {
 	ApprovalID string `json:"approval_id,omitempty" jsonschema:"From an approval_pending result: repeat the call with this id to keep waiting."`
 }
 
+type flowRunIn struct {
+	Device       string `json:"device,omitempty" jsonschema:"The phone, by device id or name. Required when this session holds more than one phone, or once Pinky says several tasks share it."`
+	Flow         string `json:"flow" jsonschema:"The native automation flow to run. Currently supported: tiktok-shop-links."`
+	Keyword      string `json:"keyword" jsonschema:"Search keyword for tiktok-shop-links."`
+	Count        int    `json:"count,omitempty" jsonschema:"Number of distinct product links to collect (1 to 10, default 3)."`
+	SkipAds      bool   `json:"skip_ads,omitempty" jsonschema:"Skip product cards marked Ad or Sponsored."`
+	MaxSteps     int    `json:"max_steps,omitempty" jsonschema:"Maximum observation steps (default 60)."`
+	TimeBudgetMS int    `json:"time_budget_ms,omitempty" jsonschema:"Total time budget in milliseconds (default 360000)."`
+	SettleMS     int    `json:"settle_ms,omitempty" jsonschema:"Post-action settle delay in milliseconds (default 450)."`
+	Launch       string `json:"launch,omitempty" jsonschema:"How to launch the target app at flow start: restart (default), if-needed, or never."`
+	RunDir       string `json:"run_dir,omitempty" jsonschema:"Optional directory on Pinky's computer for flow artifacts (report.json and screenshots)."`
+	Intent       string `json:"intent,omitempty" jsonschema:"One sentence on why you run this flow, shown in history."`
+	ApprovalID   string `json:"approval_id,omitempty" jsonschema:"From an approval_pending result: repeat the call with this id to keep waiting."`
+}
+
 // schema derives the input schema of T and lets patch add enums and limits.
 func schema[T any](patch func(props map[string]*jsonschema.Schema)) *jsonschema.Schema {
 	s, err := jsonschema.For[T](nil)
@@ -794,6 +809,34 @@ func (s *Server) addTools(srv *sdk.Server, remote bool) {
 			return render(s.session(req, remote).Clipboard(ctx, gateway.ClipboardRequest{
 				Call:   gateway.Call{Device: strings.TrimSpace(in.Device), Intent: strings.TrimSpace(in.Intent), ApprovalID: strings.TrimSpace(in.ApprovalID), Progress: progress(ctx, req)},
 				Action: in.Action, Text: in.Text})), nil, nil
+		})
+
+	sdk.AddTool(srv, &sdk.Tool{Name: "phone_flow_run", Title: "Run a native automation flow",
+		Description: "Run a native in-process automation flow directly on the connected phone without per-step MCP round-trips. " +
+			"Currently supports tiktok-shop-links. Requires an active phone_connect lease; refused for watch-only, read-only, or when the target app is blocked by policy. " +
+			"Returns a structured JSON flow summary and items on the flow: line.",
+		InputSchema: schema[flowRunIn](func(p map[string]*jsonschema.Schema) {
+			enum(p["flow"], "tiktok-shop-links")
+			enum(p["launch"], "restart", "if-needed", "never")
+			bounds(p["count"], 1, 10)
+			bounds(p["max_steps"], 1, 500)
+			bounds(p["time_budget_ms"], 1000, 3600000)
+			bounds(p["settle_ms"], 0, 10000)
+		}),
+		Annotations: acting},
+		func(ctx context.Context, req *sdk.CallToolRequest, in flowRunIn) (*sdk.CallToolResult, any, error) {
+			return render(s.session(req, remote).RunFlow(ctx, gateway.FlowRequest{
+				Call:         gateway.Call{Device: strings.TrimSpace(in.Device), Intent: strings.TrimSpace(in.Intent), ApprovalID: strings.TrimSpace(in.ApprovalID), Progress: progress(ctx, req)},
+				Flow:         in.Flow,
+				Keyword:      in.Keyword,
+				Count:        in.Count,
+				SkipAds:      in.SkipAds,
+				MaxSteps:     in.MaxSteps,
+				TimeBudgetMS: in.TimeBudgetMS,
+				SettleMS:     in.SettleMS,
+				Launch:       in.Launch,
+				RunDir:       in.RunDir,
+			})), nil, nil
 		})
 
 	s.addTaskTools(srv, remote)
