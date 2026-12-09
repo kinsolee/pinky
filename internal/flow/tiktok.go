@@ -668,27 +668,39 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 	}
 
 	var (
-		shareTaps      int
-		shareWaits     int
-		goal           = goalReachSearch
-		misses         int
-		actions        int
-		typed          int
-		popupCloses    int
-		pageQualified  = make(map[CardPosition]bool)
-		liveMarked     = make(map[CardPosition]bool)
-		opened         = make(map[CardPosition]bool)
-		scrolls        int
-		backs          int
-		gridWaits      int
-		card           *activeCard
-		cardJustTapped bool
-		lastRelaunches = rt.relaunches
-		relocateWaits  int
-		loadingWaits   int
-		videoBacks     int
-		takenLink      string
+		shareTaps         int
+		shareWaits        int
+		goal              = goalReachSearch
+		misses            int
+		actions           int
+		typed             int
+		popupCloses       int
+		pageQualified     = make(map[CardPosition]bool)
+		liveMarked        = make(map[CardPosition]bool)
+		opened            = make(map[CardPosition]bool)
+		scrolls           int
+		backs             int
+		gridWaits         int
+		card              *activeCard
+		cardJustTapped    bool
+		lastRelaunches    = rt.relaunches
+		pendingRelocate   bool
+		loadingWaits      int
+		uncertainWaits    int
+		uncertainBacks    int
+		uncertainRestarts int
+		videoBacks        int
+		takenLink         string
 	)
+
+	isKnownActivePage := func(p string) bool {
+		switch p {
+		case "results_grid", "product_detail", "search_input", "shop_home", "video_feed", "live_room":
+			return true
+		default:
+			return false
+		}
+	}
 
 	newPage := func() {
 		pageQualified = make(map[CardPosition]bool)
@@ -699,6 +711,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 		if next != goal {
 			misses = 0
 			actions = 0
+			backs = 0
 		}
 		goal = next
 	}
@@ -863,6 +876,9 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 			return goalPick, true, false
 		}
 		if page == "product_detail" || shareOpen {
+			if card == nil {
+				return goalReturn, true, false
+			}
 			if goal == goalCopy {
 				return goalCopy, true, false
 			}
@@ -1044,6 +1060,9 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 		cardJustTapped = false
 		relaunched := rt.relaunches != lastRelaunches
 		lastRelaunches = rt.relaunches
+		if relaunched {
+			pendingRelocate = true
+		}
 		home := isHome(obs, a, page)
 
 		if takenLink != "" {
@@ -1128,6 +1147,11 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 			continue
 		}
 		consentBackTried = false
+
+		if isKnownActivePage(page) || inLive {
+			uncertainWaits = 0
+			uncertainBacks = 0
+		}
 
 		if inLive {
 			if !liveBackTried && a["loading"].Noul >= T.Popup && liveLoadWaits < 2 {
@@ -1214,20 +1238,55 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 			loadingWaits = 0
 		}
 
-		if relaunched || (home && goal != goalReachSearch) {
-			next, hasNext, wait := relocate(page, home, shareOpen)
-			if wait && relocateWaits < 2 {
-				relocateWaits++
-				rt.Decide(fmt.Sprintf("after a relaunch the screen is %s; wait for it to settle", page))
+		if (page == "uncertain" || page == "other") && !shareOpen {
+			if uncertainWaits < 2 {
+				uncertainWaits++
+				rt.Decide(fmt.Sprintf("screen is %s; wait for it to settle (%d/2)", page, uncertainWaits))
 				if err := rt.Sleep(ctx, rt.coldStartDelay); err != nil {
 					return false, nil, "", err
 				}
 				continue
 			}
-			relocateWaits = 0
+			if uncertainBacks < 2 {
+				uncertainBacks++
+				rt.Decide(fmt.Sprintf("screen is still %s; press BACK (%d/2)", page, uncertainBacks))
+				ok, bErr := back(obs, a, "recover from "+page+" screen")
+				if bErr != nil {
+					return false, nil, "", bErr
+				}
+				if ok {
+					continue
+				}
+				uncertainBacks = 2
+			}
+			if uncertainRestarts < 2 {
+				uncertainRestarts++
+				uncertainWaits = 0
+				uncertainBacks = 0
+				loadingWaits = 0
+				card = nil
+				cardJustTapped = false
+				shareTaps = 0
+				shareWaits = 0
+				backs = 0
+				videoBacks = 0
+				rt.Decide(fmt.Sprintf("screen is persistently %s; restart app (%d/2)", page, uncertainRestarts))
+				if rErr := rt.RestartApp(ctx, "recover from persistent uncertain screen"); rErr != nil {
+					return false, nil, "", rErr
+				}
+				continue
+			}
+		}
+
+		if pendingRelocate || (home && goal != goalReachSearch) {
+			wasRelocating := pendingRelocate
+			next, hasNext, wait := relocate(page, home, shareOpen)
+			if !wait {
+				pendingRelocate = false
+			}
 			if hasNext {
 				prefix := "on the home feed"
-				if relaunched {
+				if wasRelocating {
 					prefix = "TikTok was relaunched"
 				}
 				rt.Decide(fmt.Sprintf("%s: re-locate to %s (page %s)", prefix, next, page))
@@ -1247,9 +1306,38 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 				}
 				continue
 			}
-			if page == "results_grid" || page == "product_detail" {
-				if _, err := back(obs, a, "leave "+page); err != nil {
-					return false, nil, "", err
+			if shareOpen || page == "results_grid" || page == "product_detail" {
+				backs++
+				if backs > 4 {
+					backs = 0
+					if uncertainRestarts < 2 {
+						uncertainRestarts++
+						uncertainWaits = 0
+						uncertainBacks = 0
+						loadingWaits = 0
+						card = nil
+						cardJustTapped = false
+						rt.Decide(fmt.Sprintf("stuck leaving %s at startup; restart app (%d/2)", page, uncertainRestarts))
+						if rErr := rt.RestartApp(ctx, "recover from stuck startup screen"); rErr != nil {
+							return false, nil, "", rErr
+						}
+						continue
+					}
+					if err := miss(fmt.Sprintf("could not leave %s at startup", page), "Open the TikTok Shop search input page: from the video feed tap the Shop tab at the top, then tap the search box at the top of the Shop page."); err != nil {
+						return false, nil, "", err
+					}
+					continue
+				}
+				reason := "leave " + page
+				if shareOpen {
+					reason = "close share panel"
+				}
+				ok, bErr := back(obs, a, reason)
+				if bErr != nil {
+					return false, nil, "", bErr
+				}
+				if !ok {
+					backs = 4
 				}
 				continue
 			}
@@ -1262,6 +1350,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 				continue
 			}
 			if page == "video_feed" {
+				backs = 0
 				pAns := a["shop_tab_present"]
 				bAns := a["shop_tab"]
 				var boxPtr *JevAnswer
@@ -1288,6 +1377,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 			pSearch := a["shop_search_present"]
 			bSearch := a["shop_search"]
 			if page == "shop_home" && located(&pSearch, bSearch, "shop_search", false) && bSearch.Box != nil {
+				backs = 0
 				if _, err := rt.Tap(ctx, obs, JevBoxCenter(*bSearch.Box), "Shop search box", TapOptions{
 					CoordSource: CoordJevBox,
 				}); err != nil {
@@ -1405,7 +1495,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 				}
 				continue
 			}
-			if page == "product_detail" || page == "video_feed" || page == "other" {
+			if page == "product_detail" || page == "video_feed" || (page == "other" && uncertainRestarts < 2) {
 				backs++
 				if backs > 4 {
 					backs = 0
@@ -1676,6 +1766,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 			}
 			if page == "results_grid" {
 				rt.Decide("still on the grid after the card tap; next card on the next observation")
+				card = nil
 				setGoal(goalPick)
 				continue
 			}
