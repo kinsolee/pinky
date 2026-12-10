@@ -677,9 +677,11 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 		popupCloses       int
 		pageQualified     = make(map[CardPosition]bool)
 		liveMarked        = make(map[CardPosition]bool)
-		opened            = make(map[CardPosition]bool)
-		scrolls           int
-		backs             int
+		opened                = make(map[CardPosition]bool)
+		scrolls               int
+		scrollsWithoutNewItem int
+		itemsAtLastScroll     int
+		backs                 int
 		gridWaits         int
 		card              *activeCard
 		cardJustTapped    bool
@@ -706,6 +708,11 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 		pageQualified = make(map[CardPosition]bool)
 		opened = make(map[CardPosition]bool)
 		liveMarked = make(map[CardPosition]bool)
+	}
+	resetScrolls := func() {
+		scrolls = 0
+		scrollsWithoutNewItem = 0
+		itemsAtLastScroll = len(items)
 	}
 	setGoal := func(next tiktokGoal) {
 		if next != goal {
@@ -884,7 +891,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 		searching := goal == goalReachSearch || goal == goalType || goal == goalResults
 		if home || page == "shop_home" {
 			newPage()
-			scrolls = 0
+			resetScrolls()
 			typed = 0
 			card = nil
 			videoBacks = 0
@@ -924,7 +931,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 		return "", false, false
 	}
 
-	pick := func(obs *Observation, a map[string]JevAnswer) error {
+	pick := func(obs *Observation, a map[string]JevAnswer) (bool, error) {
 		cards := make([]cardView, 0, len(CardPositions))
 		for _, pos := range CardPositions {
 			p := string(pos)
@@ -1041,7 +1048,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 				CoordSource: src,
 			})
 			if err != nil {
-				return err
+				return false, err
 			}
 			if tapped {
 				cardJustTapped = true
@@ -1049,7 +1056,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 				card = nil
 				setGoal(goalPick)
 			}
-			return nil
+			return false, nil
 		}
 		if firstUnlocated != nil {
 			card = nil
@@ -1061,7 +1068,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 				if firstUnlocated.box.Confidence != nil {
 					conf = *firstUnlocated.box.Confidence
 				}
-				return miss(
+				return false, miss(
 					fmt.Sprintf("%s card box confidence %.2f is below %.2f", firstUnlocated.position, conf, T.Box),
 					fmt.Sprintf("Open the product card in the %s position of the TikTok Shop results grid by tapping its photo. Stop when its product page shows.", positionWords[firstUnlocated.position]),
 				)
@@ -1078,16 +1085,28 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 		if !anyProduct && gridWaits < 2 {
 			gridWaits++
 			rt.Decide("no product cards visible yet; wait for the grid")
-			return rt.Sleep(ctx, min(rt.coldStartDelay, 1200*time.Millisecond))
+			return false, rt.Sleep(ctx, min(rt.coldStartDelay, 1200*time.Millisecond))
 		}
 		gridWaits = 0
+		if scrolls > 0 {
+			if len(items) > itemsAtLastScroll {
+				scrollsWithoutNewItem = 0
+			} else {
+				scrollsWithoutNewItem++
+			}
+		}
+		if scrollsWithoutNewItem >= 2 && len(items) > 0 {
+			rt.Decide(fmt.Sprintf("no new unique items after %d consecutive scrolls; stopping cleanly with %d links", scrollsWithoutNewItem, len(items)))
+			return true, nil
+		}
 		if scrolls >= params.MaxScrolls {
 			reason := fmt.Sprintf("no product cards found after %d scrolls", scrolls)
 			if len(items) > 0 {
 				reason = fmt.Sprintf("only %d of %d links after %d scrolls", len(items), params.Count, scrolls)
 			}
-			return &flowStopError{status: StatusFailed, reason: reason}
+			return false, &flowStopError{status: StatusFailed, reason: reason}
 		}
+		itemsAtLastScroll = len(items)
 		distance := 0.45
 		if cards[2].product >= 0.5 && located(nil, cards[2].box, "bottom_left_card", true) && cards[2].box.Box != nil {
 			distance = math.Min(0.7, math.Max(0.25, cards[2].box.Box.Top-0.22))
@@ -1095,7 +1114,19 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 		scrolls++
 		newPage()
 		_, err := rt.Swipe(ctx, obs, RatioPoint{X: 0.5, Y: 0.85}, RatioPoint{X: 0.5, Y: 0.85 - distance}, 900*time.Millisecond, fmt.Sprintf("scroll %d", scrolls))
-		return err
+		return false, err
+	}
+
+	runPick := func(obs *Observation, a map[string]JevAnswer) (bool, *TiktokShopLinksResult, error) {
+		done, err := pick(obs, a)
+		if err != nil || !done {
+			return false, nil, err
+		}
+		res, bErr := buildResult(false)
+		if bErr != nil {
+			return false, nil, bErr
+		}
+		return true, res, nil
 	}
 
 	for {
@@ -1521,8 +1552,12 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 					rt.Decide(fmt.Sprintf("warning: results page query may differ from the keyword (jev %.2f)", a["field_has_keyword"].Noul))
 				}
 				setGoal(goalPick)
-				if err := pick(obs, a); err != nil {
+				done, res, err := runPick(obs, a)
+				if err != nil {
 					return false, nil, "", err
+				}
+				if done {
+					return true, res, fmt.Sprintf("collected %d links (no new items after %d consecutive scrolls)", len(items), scrollsWithoutNewItem), nil
 				}
 				continue
 			}
@@ -1556,8 +1591,12 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 				backs = 0
 				videoBacks = 0
 				setGoal(goalPick)
-				if err := pick(obs, a); err != nil {
+				done, res, err := runPick(obs, a)
+				if err != nil {
 					return false, nil, "", err
+				}
+				if done {
+					return true, res, fmt.Sprintf("collected %d links (no new items after %d consecutive scrolls)", len(items), scrollsWithoutNewItem), nil
 				}
 				continue
 			}
@@ -1577,7 +1616,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 						videoBacks = 0
 						setGoal(goalReachSearch)
 						newPage()
-						scrolls = 0
+						resetScrolls()
 						typed = 0
 						continue
 					}
@@ -1589,7 +1628,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 				if !ok {
 					setGoal(goalReachSearch)
 					newPage()
-					scrolls = 0
+					resetScrolls()
 					typed = 0
 				}
 				continue
@@ -1597,7 +1636,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 			if page == "search_input" {
 				rt.Decide("back at the search page: search again (seen products are skipped by ID)")
 				newPage()
-				scrolls = 0
+				resetScrolls()
 				typed = 0
 				setGoal(goalType)
 				if err := typeKeyword(); err != nil {
@@ -1608,7 +1647,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 			if page == "shop_home" {
 				setGoal(goalReachSearch)
 				newPage()
-				scrolls = 0
+				resetScrolls()
 				typed = 0
 				continue
 			}

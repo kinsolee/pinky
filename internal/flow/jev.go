@@ -31,7 +31,7 @@ const (
 	// DefaultJevTimeout is the per-attempt HTTP timeout for JEV requests.
 	DefaultJevTimeout = 10 * time.Second
 	// DefaultJevMaxRetries is the default retry count for retryable failures.
-	DefaultJevMaxRetries = 1
+	DefaultJevMaxRetries = 2
 	// DefaultJevRetryDelay is the default delay before retrying a failed request.
 	DefaultJevRetryDelay = 300 * time.Millisecond
 
@@ -795,6 +795,10 @@ func (c *JevClient) Ask(ctx context.Context, req JevRequest) (*JevResponse, erro
 
 		if reqErr.Retryable && retries < c.maxRetries {
 			retries++
+			if c.httpClient != nil && (reqErr.Code == JevErrNetwork || reqErr.Code == JevErrTimeout) {
+				// Clear dead keep-alive sockets (EOF / reset / timeout) before sleeping and retrying.
+				c.httpClient.CloseIdleConnections()
+			}
 			if sleepErr := c.sleep(ctx, c.retryDelay); sleepErr != nil {
 				aborted := &JevError{Code: JevErrAborted, Message: "Jev request aborted"}
 				emit(JevCallRecord{

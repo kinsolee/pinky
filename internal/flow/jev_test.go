@@ -31,6 +31,9 @@ func TestJevConfigFromLookup(t *testing.T) {
 		if cfg.Model != DefaultJevModel {
 			t.Fatalf("Model = %q, want %q", cfg.Model, DefaultJevModel)
 		}
+		if DefaultJevMaxRetries != 2 || cfg.MaxRetries != 2 {
+			t.Fatalf("DefaultJevMaxRetries=%d cfg.MaxRetries=%d, want 2", DefaultJevMaxRetries, cfg.MaxRetries)
+		}
 		if cfg.Fallback != nil {
 			t.Fatalf("Fallback = %+v, want nil", cfg.Fallback)
 		}
@@ -288,4 +291,136 @@ func TestJevClientPrimaryFallbackRetryAndRedaction(t *testing.T) {
 	if !strings.Contains(err.Error(), "[REDACTED]") {
 		t.Fatalf("expected [REDACTED] in error: %s", err.Error())
 	}
+}
+
+type closeIdleTrackingTransport struct {
+	rt         func(*http.Request) (*http.Response, error)
+	closeCalls atomic.Int32
+}
+
+func (t *closeIdleTrackingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return t.rt(r)
+}
+
+func (t *closeIdleTrackingTransport) CloseIdleConnections() {
+	t.closeCalls.Add(1)
+}
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+func (e errReader) Close() error             { return nil }
+
+func TestJevClientTransientEOFRetryAndCloseIdle(t *testing.T) {
+	t.Run("recovers_after_two_transient_eof_errors_using_default_retries", func(t *testing.T) {
+		var attempts atomic.Int32
+		var events []string
+		tr := &closeIdleTrackingTransport{}
+		tr.rt = func(r *http.Request) (*http.Response, error) {
+			n := attempts.Add(1)
+			events = append(events, "roundtrip")
+			switch n {
+			case 1:
+				return nil, io.EOF
+			case 2:
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       errReader{err: io.ErrUnexpectedEOF},
+				}, nil
+			default:
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"answers":{"ok":{"type":"noul","noul":0.95}}}`)),
+				}, nil
+			}
+		}
+
+		cfg := JevConfigFromLookup(func(k string) (string, bool) {
+			if k == "FLOW_JEV_API_KEY" {
+				return "k-eof", true
+			}
+			return "", false
+		})
+		cfg.RoundTripper = tr
+		cfg.RetryDelay = 1 * time.Millisecond
+		cfg.Sleep = func(_ context.Context, _ time.Duration) error {
+			events = append(events, "sleep")
+			// Verify CloseIdleConnections was already called before sleep.
+			if int(tr.closeCalls.Load()) < len(events)/2 {
+				t.Fatalf("expected CloseIdleConnections before sleep; events=%v closeCalls=%d", events, tr.closeCalls.Load())
+			}
+			return nil
+		}
+
+		client, err := NewJevClient(cfg)
+		if err != nil {
+			t.Fatalf("NewJevClient: %v", err)
+		}
+		res, err := client.Ask(context.Background(), JevRequest{
+			State:     map[string]any{"x": 1},
+			Questions: map[string]JevQuestion{"ok": NoulQuestion("ok?")},
+		})
+		if err != nil {
+			t.Fatalf("expected recovery on 3rd attempt, got err=%v", err)
+		}
+		if res.Attempts != 3 || attempts.Load() != 3 {
+			t.Fatalf("Attempts = %d (transport %d), want 3", res.Attempts, attempts.Load())
+		}
+		if tr.closeCalls.Load() != 2 {
+			t.Fatalf("CloseIdleConnections calls = %d, want 2", tr.closeCalls.Load())
+		}
+		if res.Answers["ok"].Noul != 0.95 {
+			t.Fatalf("unexpected answer: %+v", res.Answers["ok"])
+		}
+	})
+
+	t.Run("real_hijacked_eof_exhausts_after_three_attempts", func(t *testing.T) {
+		var srvCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srvCalls.Add(1)
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Fatal("ResponseWriter does not implement http.Hijacker")
+			}
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				t.Fatalf("Hijack: %v", err)
+			}
+			_ = conn.Close()
+		}))
+		defer srv.Close()
+
+		var lastRec JevCallRecord
+		cfg := JevConfigFromLookup(func(k string) (string, bool) {
+			switch k {
+			case "FLOW_JEV_BASE_URL":
+				return srv.URL, true
+			case "FLOW_JEV_API_KEY":
+				return "k-hijack", true
+			default:
+				return "", false
+			}
+		})
+		cfg.RetryDelay = 1 * time.Millisecond
+		cfg.OnCall = func(rec JevCallRecord) { lastRec = rec }
+
+		client, err := NewJevClient(cfg)
+		if err != nil {
+			t.Fatalf("NewJevClient: %v", err)
+		}
+		_, err = client.Ask(context.Background(), JevRequest{
+			State:     map[string]any{"x": 1},
+			Questions: map[string]JevQuestion{"ok": NoulQuestion("ok?")},
+		})
+		if err == nil {
+			t.Fatal("expected error after exhausting retries")
+		}
+		var je *JevError
+		if !errors.As(err, &je) || je.Code != JevErrNetwork {
+			t.Fatalf("expected JevErrNetwork, got %v", err)
+		}
+		if srvCalls.Load() != 3 || lastRec.Attempts != 3 || lastRec.OK {
+			t.Fatalf("expected 3 total attempts on default MaxRetries=2, got srvCalls=%d rec=%+v", srvCalls.Load(), lastRec)
+		}
+	})
 }

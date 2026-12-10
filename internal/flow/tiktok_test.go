@@ -2966,3 +2966,474 @@ func TestTikTokAsyncShortLinkResolution(t *testing.T) {
 		t.Fatalf("AssertItemScreenshots: %v", err)
 	}
 }
+
+func TestTikTokShortListScrollsWithoutNewItemEarlyDone(t *testing.T) {
+	t.Run("two_item_list_exits_done_after_two_scrolls_without_new_items", func(t *testing.T) {
+		var mu sync.Mutex
+		stage := "search"
+		activePos := ""
+		swipes := 0
+
+		fakeDev := fake.NewDevice("SER-SHORT", "Pixel")
+		setScr := func(s string) {
+			el := []screen.Element{}
+			switch s {
+			case "search":
+				el = []screen.Element{{Ref: 1, Role: screen.RoleInput, Label: "Search", Hint: "Search", Bounds: screen.Rect{X: 100, Y: 120, W: 700, H: 100}}}
+			case "search_typed":
+				el = []screen.Element{{Ref: 1, Role: screen.RoleInput, Label: "tapete", Content: "tapete", Hint: "Search", Bounds: screen.Rect{X: 100, Y: 120, W: 700, H: 100}}}
+			case "product":
+				el = []screen.Element{{Ref: 2, Role: screen.RoleButton, Label: "Share", Bounds: screen.Rect{X: 840, Y: 110, W: 90, H: 90}}}
+			case "share":
+				el = []screen.Element{{Ref: 3, Role: screen.RoleButton, Label: "Copy link", Bounds: screen.Rect{X: 90, Y: 1820, W: 180, H: 160}}}
+			}
+			fakeDev.SetScreen(&screen.Screen{
+				Width: 1080, Height: 2400, Orientation: "portrait",
+				App:      screen.App{ID: TikTokPackage, Name: "TikTok"},
+				Elements: el,
+			})
+		}
+		setScr(stage)
+
+		fakeDev.OnInput(func(a fake.Action) {
+			if a.Kind == "set_clipboard" {
+				return
+			}
+			var setClip string
+			mu.Lock()
+			switch stage {
+			case "search":
+				if a.Kind == "type" {
+					stage = "search_typed"
+				}
+			case "search_typed":
+				if a.Kind == "key" && a.Text == "enter" {
+					stage = "grid"
+				}
+			case "grid":
+				if a.Kind == "tap" {
+					if a.P.X < 540 {
+						activePos = "left"
+					} else {
+						activePos = "right"
+					}
+					stage = "product"
+				} else if a.Kind == "swipe" {
+					swipes++
+				}
+			case "product":
+				if a.Kind == "tap" {
+					stage = "share"
+				} else if a.Kind == "key" && a.Text == "back" {
+					stage = "grid"
+				}
+			case "share":
+				if a.Kind == "tap" {
+					if activePos == "left" {
+						setClip = "https://vt.tiktok.com/ZSMshort1/"
+					} else {
+						setClip = "https://vt.tiktok.com/ZSMshort2/"
+					}
+					stage = "product"
+				}
+			}
+			next := stage
+			mu.Unlock()
+			if setClip != "" {
+				_ = fakeDev.SetClipboard(context.Background(), setClip)
+			}
+			setScr(next)
+		})
+
+		jevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Questions map[string]struct {
+					Type string `json:"type"`
+				} `json:"questions"`
+			}
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &req)
+			mu.Lock()
+			st := stage
+			mu.Unlock()
+
+			ans := make(map[string]any)
+			if _, isCrop := req.Questions["risky"]; isCrop {
+				ans["risky"] = map[string]any{"type": "noul", "noul": 0.02}
+				ans["confirm"] = map[string]any{"type": "noul", "noul": 0.95}
+			} else {
+				for qName, qSpec := range req.Questions {
+					switch qName {
+					case "page":
+						ch := "results_grid"
+						if st == "search" || st == "search_typed" {
+							ch = "search_input"
+						} else if st == "product" || st == "share" {
+							ch = "product_detail"
+						}
+						ans[qName] = map[string]any{"type": "choice", "choice": ch, "confidence": 0.96, "probabilities": map[string]float64{ch: 0.96}}
+					case "field_has_keyword":
+						v := 0.01
+						if st == "search_typed" || st == "grid" {
+							v = 0.96
+						}
+						ans[qName] = map[string]any{"type": "noul", "noul": v}
+					case "top_left_price", "top_right_price":
+						ans[qName] = map[string]any{"type": "noul", "noul": 0.95}
+					case "top_left_card":
+						ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.25, "bottom": 0.55, "left": 0.04, "right": 0.48}, "confidence": 0.90}
+					case "top_right_card":
+						ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.25, "bottom": 0.55, "left": 0.52, "right": 0.96}, "confidence": 0.90}
+					case "share_open", "copy_link_present":
+						v := 0.01
+						if st == "share" {
+							v = 0.97
+						}
+						ans[qName] = map[string]any{"type": "noul", "noul": v}
+					case "share_icon_present":
+						ans[qName] = map[string]any{"type": "noul", "noul": 0.95}
+					case "share_icon":
+						ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.04, "bottom": 0.08, "left": 0.78, "right": 0.86}, "confidence": 0.92}
+					case "copy_link":
+						ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.76, "bottom": 0.82, "left": 0.08, "right": 0.25}, "confidence": 0.90}
+					case "relevant":
+						ans[qName] = map[string]any{"type": "noul", "noul": 0.93}
+					default:
+						if qSpec.Type == "box" {
+							ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.6, "bottom": 0.9, "left": 0.1, "right": 0.4}, "confidence": 0.05}
+						} else {
+							ans[qName] = map[string]any{"type": "noul", "noul": 0.01}
+						}
+					}
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"model": "jev-preview", "answers": ans})
+		}))
+		defer jevSrv.Close()
+
+		linkRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			pid := "1729482716253647801"
+			if strings.Contains(r.URL.String(), "ZSMshort2") {
+				pid = "1729482716253647802"
+			}
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     http.Header{"Location": []string{"https://www.tiktok.com/view/product/" + pid}},
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		})
+
+		jevClient, _ := NewJevClient(JevConfig{Primary: JevEndpoint{BaseURL: jevSrv.URL, APIKey: "test-key"}})
+		out, err := RunTikTokShopLinks(context.Background(), FlowOptions{
+			Serial:       "SER-SHORT",
+			Device:       fakeDev,
+			Jev:          jevClient,
+			LinkResolver: &LinkResolver{Transport: linkRT, Backoff: []time.Duration{time.Millisecond}},
+			LaunchMode:   LaunchNever,
+			RunDir:       t.TempDir(),
+			Sleep:        func(context.Context, time.Duration) error { return nil },
+		}, TiktokShopLinksParams{Keyword: "tapete", Count: 5, MaxScrolls: 4})
+		if err != nil {
+			t.Fatalf("RunTikTokShopLinks: %v", err)
+		}
+		if !out.Success || out.Status != StatusDone {
+			t.Fatalf("expected clean StatusDone early exit, got status=%s success=%v reason=%q", out.Status, out.Success, out.Reason)
+		}
+		if out.Steps >= DefaultMaxSteps {
+			t.Fatalf("expected early exit well below DefaultMaxSteps (%d), got %d steps", DefaultMaxSteps, out.Steps)
+		}
+		mu.Lock()
+		gotSwipes := swipes
+		mu.Unlock()
+		if gotSwipes != 2 {
+			t.Fatalf("expected 2 scrolls before early exit (well before MaxScrolls=4), got %d", gotSwipes)
+		}
+		res := out.Result.(*TiktokShopLinksResult)
+		if len(res.Items) != 2 {
+			t.Fatalf("expected 2 unique items, got %d: %+v", len(res.Items), res.Items)
+		}
+		if len(res.Duplicates) != 4 {
+			t.Fatalf("expected 4 duplicates across 2 scroll retries, got %d: %v", len(res.Duplicates), res.Duplicates)
+		}
+		if err := AssertItemsResolved(res.Items); err != nil {
+			t.Fatalf("AssertItemsResolved: %v", err)
+		}
+		if err := AssertItemScreenshots(res.Items, out.RunDir); err != nil {
+			t.Fatalf("AssertItemScreenshots: %v", err)
+		}
+	})
+
+	t.Run("empty_list_still_fails_after_max_scrolls", func(t *testing.T) {
+		var mu sync.Mutex
+		stage := "search"
+
+		fakeDev := fake.NewDevice("SER-EMPTY", "Pixel")
+		setScr := func(s string) {
+			el := []screen.Element{}
+			if s == "search" {
+				el = []screen.Element{{Ref: 1, Role: screen.RoleInput, Label: "Search", Hint: "Search", Bounds: screen.Rect{X: 100, Y: 120, W: 700, H: 100}}}
+			} else if s == "search_typed" {
+				el = []screen.Element{{Ref: 1, Role: screen.RoleInput, Label: "vazio", Content: "vazio", Hint: "Search", Bounds: screen.Rect{X: 100, Y: 120, W: 700, H: 100}}}
+			}
+			fakeDev.SetScreen(&screen.Screen{
+				Width: 1080, Height: 2400, Orientation: "portrait",
+				App:      screen.App{ID: TikTokPackage, Name: "TikTok"},
+				Elements: el,
+			})
+		}
+		setScr(stage)
+		fakeDev.OnInput(func(a fake.Action) {
+			mu.Lock()
+			switch stage {
+			case "search":
+				if a.Kind == "type" {
+					stage = "search_typed"
+				}
+			case "search_typed":
+				if a.Kind == "key" && a.Text == "enter" {
+					stage = "grid"
+				}
+			}
+			next := stage
+			mu.Unlock()
+			setScr(next)
+		})
+
+		jevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Questions map[string]struct {
+					Type string `json:"type"`
+				} `json:"questions"`
+			}
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &req)
+			mu.Lock()
+			st := stage
+			mu.Unlock()
+
+			ans := make(map[string]any)
+			for qName, qSpec := range req.Questions {
+				switch qName {
+				case "page":
+					ch := "results_grid"
+					if st == "search" || st == "search_typed" {
+						ch = "search_input"
+					}
+					ans[qName] = map[string]any{"type": "choice", "choice": ch, "confidence": 0.96, "probabilities": map[string]float64{ch: 0.96}}
+				case "field_has_keyword":
+					v := 0.01
+					if st == "search_typed" || st == "grid" {
+						v = 0.96
+					}
+					ans[qName] = map[string]any{"type": "noul", "noul": v}
+				default:
+					if qSpec.Type == "box" {
+						ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.6, "bottom": 0.9, "left": 0.1, "right": 0.4}, "confidence": 0.05}
+					} else {
+						ans[qName] = map[string]any{"type": "noul", "noul": 0.01}
+					}
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"model": "jev-preview", "answers": ans})
+		}))
+		defer jevSrv.Close()
+
+		jevClient, _ := NewJevClient(JevConfig{Primary: JevEndpoint{BaseURL: jevSrv.URL, APIKey: "test-key"}})
+		out, err := RunTikTokShopLinks(context.Background(), FlowOptions{
+			Serial:     "SER-EMPTY",
+			Device:     fakeDev,
+			Jev:        jevClient,
+			LaunchMode: LaunchNever,
+			RunDir:     t.TempDir(),
+			Sleep:      func(context.Context, time.Duration) error { return nil },
+		}, TiktokShopLinksParams{Keyword: "vazio", Count: 5, MaxScrolls: 2})
+		if err != nil {
+			t.Fatalf("RunTikTokShopLinks: %v", err)
+		}
+		if out.Success || out.Status != StatusFailed || !strings.Contains(out.Reason, "no product cards found after 2 scrolls") {
+			t.Fatalf("expected StatusFailed on empty list after 2 scrolls, got status=%s success=%v reason=%q", out.Status, out.Success, out.Reason)
+		}
+	})
+
+	t.Run("normal_paging_resets_counter_when_new_item_found_on_second_scroll", func(t *testing.T) {
+		var mu sync.Mutex
+		stage := "search"
+		activePos := ""
+		swipes := 0
+
+		fakeDev := fake.NewDevice("SER-PAGE", "Pixel")
+		setScr := func(s string) {
+			el := []screen.Element{}
+			switch s {
+			case "search":
+				el = []screen.Element{{Ref: 1, Role: screen.RoleInput, Label: "Search", Hint: "Search", Bounds: screen.Rect{X: 100, Y: 120, W: 700, H: 100}}}
+			case "search_typed":
+				el = []screen.Element{{Ref: 1, Role: screen.RoleInput, Label: "tapete", Content: "tapete", Hint: "Search", Bounds: screen.Rect{X: 100, Y: 120, W: 700, H: 100}}}
+			case "product":
+				el = []screen.Element{{Ref: 2, Role: screen.RoleButton, Label: "Share", Bounds: screen.Rect{X: 840, Y: 110, W: 90, H: 90}}}
+			case "share":
+				el = []screen.Element{{Ref: 3, Role: screen.RoleButton, Label: "Copy link", Bounds: screen.Rect{X: 90, Y: 1820, W: 180, H: 160}}}
+			}
+			fakeDev.SetScreen(&screen.Screen{
+				Width: 1080, Height: 2400, Orientation: "portrait",
+				App:      screen.App{ID: TikTokPackage, Name: "TikTok"},
+				Elements: el,
+			})
+		}
+		setScr(stage)
+
+		fakeDev.OnInput(func(a fake.Action) {
+			if a.Kind == "set_clipboard" {
+				return
+			}
+			var setClip string
+			mu.Lock()
+			switch stage {
+			case "search":
+				if a.Kind == "type" {
+					stage = "search_typed"
+				}
+			case "search_typed":
+				if a.Kind == "key" && a.Text == "enter" {
+					stage = "grid"
+				}
+			case "grid":
+				if a.Kind == "tap" {
+					if a.P.X < 540 {
+						activePos = "left"
+					} else {
+						activePos = "right"
+					}
+					stage = "product"
+				} else if a.Kind == "swipe" {
+					swipes++
+				}
+			case "product":
+				if a.Kind == "tap" {
+					stage = "share"
+				} else if a.Kind == "key" && a.Text == "back" {
+					stage = "grid"
+				}
+			case "share":
+				if a.Kind == "tap" {
+					// Scroll 0: item1 + item2; Scroll 1: duplicate item1 + item2; Scroll 2: new item3!
+					if swipes >= 2 && activePos == "left" {
+						setClip = "https://vt.tiktok.com/ZSMpage3/"
+					} else if activePos == "left" {
+						setClip = "https://vt.tiktok.com/ZSMpage1/"
+					} else {
+						setClip = "https://vt.tiktok.com/ZSMpage2/"
+					}
+					stage = "product"
+				}
+			}
+			next := stage
+			mu.Unlock()
+			if setClip != "" {
+				_ = fakeDev.SetClipboard(context.Background(), setClip)
+			}
+			setScr(next)
+		})
+
+		jevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Questions map[string]struct {
+					Type string `json:"type"`
+				} `json:"questions"`
+			}
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &req)
+			mu.Lock()
+			st := stage
+			mu.Unlock()
+
+			ans := make(map[string]any)
+			if _, isCrop := req.Questions["risky"]; isCrop {
+				ans["risky"] = map[string]any{"type": "noul", "noul": 0.02}
+				ans["confirm"] = map[string]any{"type": "noul", "noul": 0.95}
+			} else {
+				for qName, qSpec := range req.Questions {
+					switch qName {
+					case "page":
+						ch := "results_grid"
+						if st == "search" || st == "search_typed" {
+							ch = "search_input"
+						} else if st == "product" || st == "share" {
+							ch = "product_detail"
+						}
+						ans[qName] = map[string]any{"type": "choice", "choice": ch, "confidence": 0.96, "probabilities": map[string]float64{ch: 0.96}}
+					case "field_has_keyword":
+						v := 0.01
+						if st == "search_typed" || st == "grid" {
+							v = 0.96
+						}
+						ans[qName] = map[string]any{"type": "noul", "noul": v}
+					case "top_left_price", "top_right_price":
+						ans[qName] = map[string]any{"type": "noul", "noul": 0.95}
+					case "top_left_card":
+						ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.25, "bottom": 0.55, "left": 0.04, "right": 0.48}, "confidence": 0.90}
+					case "top_right_card":
+						ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.25, "bottom": 0.55, "left": 0.52, "right": 0.96}, "confidence": 0.90}
+					case "share_open", "copy_link_present":
+						v := 0.01
+						if st == "share" {
+							v = 0.97
+						}
+						ans[qName] = map[string]any{"type": "noul", "noul": v}
+					case "share_icon_present":
+						ans[qName] = map[string]any{"type": "noul", "noul": 0.95}
+					case "share_icon":
+						ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.04, "bottom": 0.08, "left": 0.78, "right": 0.86}, "confidence": 0.92}
+					case "copy_link":
+						ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.76, "bottom": 0.82, "left": 0.08, "right": 0.25}, "confidence": 0.90}
+					case "relevant":
+						ans[qName] = map[string]any{"type": "noul", "noul": 0.93}
+					default:
+						if qSpec.Type == "box" {
+							ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.6, "bottom": 0.9, "left": 0.1, "right": 0.4}, "confidence": 0.05}
+						} else {
+							ans[qName] = map[string]any{"type": "noul", "noul": 0.01}
+						}
+					}
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"model": "jev-preview", "answers": ans})
+		}))
+		defer jevSrv.Close()
+
+		linkRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			pid := "1729482716253647901"
+			if strings.Contains(r.URL.String(), "ZSMpage2") {
+				pid = "1729482716253647902"
+			} else if strings.Contains(r.URL.String(), "ZSMpage3") {
+				pid = "1729482716253647903"
+			}
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     http.Header{"Location": []string{"https://www.tiktok.com/view/product/" + pid}},
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		})
+
+		jevClient, _ := NewJevClient(JevConfig{Primary: JevEndpoint{BaseURL: jevSrv.URL, APIKey: "test-key"}})
+		out, err := RunTikTokShopLinks(context.Background(), FlowOptions{
+			Serial:       "SER-PAGE",
+			Device:       fakeDev,
+			Jev:          jevClient,
+			LinkResolver: &LinkResolver{Transport: linkRT, Backoff: []time.Duration{time.Millisecond}},
+			LaunchMode:   LaunchNever,
+			RunDir:       t.TempDir(),
+			Sleep:        func(context.Context, time.Duration) error { return nil },
+		}, TiktokShopLinksParams{Keyword: "tapete", Count: 3, MaxScrolls: 4})
+		if err != nil {
+			t.Fatalf("RunTikTokShopLinks: %v", err)
+		}
+		if !out.Success || out.Status != StatusDone {
+			t.Fatalf("expected StatusDone after finding 3rd item on scroll 2, got status=%s success=%v reason=%q", out.Status, out.Success, out.Reason)
+		}
+		res := out.Result.(*TiktokShopLinksResult)
+		if len(res.Items) != 3 {
+			t.Fatalf("expected 3 unique items, got %d", len(res.Items))
+		}
+	})
+}
