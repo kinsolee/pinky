@@ -669,6 +669,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 
 	var (
 		shareTaps         int
+		shareWaits        int
 		goal              = goalReachSearch
 		misses            int
 		actions           int
@@ -1028,14 +1029,15 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 				sold:     chosen.sold >= 0.5,
 			}
 			shareTaps = 0
+			shareWaits = 0
 			setGoal(goalOpenShare)
 			src := CoordJevBox
 			if mirrored[chosen.position] {
 				src = CoordJevBoxMirrored
 			}
-			// Allow PDP payload hydration before the first Share tap while keeping settle < DefaultColdStartDelay.
+			// Give PDP hydration enough settle time before the first Share tap.
 			tapped, err := rt.Tap(ctx, obs, JevBoxCenter(*chosen.box.Box), string(chosen.position)+" card", TapOptions{
-				SettleDelay: max(rt.settleDelay, 1400*time.Millisecond),
+				SettleDelay: max(rt.settleDelay, 1750*time.Millisecond),
 				CoordSource: src,
 			})
 			if err != nil {
@@ -1331,6 +1333,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 				card = nil
 				cardJustTapped = false
 				shareTaps = 0
+				shareWaits = 0
 				backs = 0
 				videoBacks = 0
 				rt.Decide(fmt.Sprintf("screen is persistently %s; restart app (%d/2)", page, uncertainRestarts))
@@ -1733,6 +1736,14 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 			}
 
 			if page == "product_detail" {
+				if goal == goalCopy && shareWaits < 2 {
+					shareWaits++
+					rt.Decide("share panel not open yet after tapping Share; wait")
+					if err := rt.Sleep(ctx, min(rt.shareSettleDelay, 800*time.Millisecond)); err != nil {
+						return false, nil, "", err
+					}
+					continue
+				}
 				if goal == goalCopy {
 					rt.Decide("share panel not open after tapping Share; re-tap Share")
 					setGoal(goalOpenShare)
@@ -1744,7 +1755,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 						actName = parts[len(parts)-1]
 					}
 					rt.Decide(fmt.Sprintf("product half sheet over a video (%s, sheet %.2f)", actName, a["product_sheet"].Noul))
-					if shareTaps < 2 {
+					if shareTaps < 3 {
 						candidates := sheetShareCandidates(obs, a)
 						for i := 0; i < len(candidates) && i < 3; i++ {
 							cand := candidates[i]
@@ -1765,6 +1776,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 									card.shareFrame = &cardFrame{img: obs.Screen.Source, step: obs.Step.Index}
 								}
 								shareTaps++
+								shareWaits = 0
 								goal = goalCopy
 								break
 							}
@@ -1803,8 +1815,9 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 				if located(&pShare, bShare, "share_icon", false) {
 					shareBox = &bShare
 				}
-				if shareTarget := aim(obs, "share_icon", shareBox); shareTarget != nil && shareTaps < 2 {
+				if shareTarget := aim(obs, "share_icon", shareBox); shareTarget != nil && shareTaps < 3 {
 					shareTaps++
+					shareWaits = 0
 					tapped, tErr := rt.Tap(ctx, obs, shareTarget.point, "Share icon", TapOptions{
 						SettleDelay:  rt.shareSettleDelay,
 						CoordSource:  shareTarget.source,

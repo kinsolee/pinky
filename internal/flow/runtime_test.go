@@ -211,8 +211,8 @@ func TestFastPollingDefaultsAndKeepAliveTransport(t *testing.T) {
 	if DefaultClipboardPollInterval != 150*time.Millisecond {
 		t.Fatalf("DefaultClipboardPollInterval = %v, want 150ms", DefaultClipboardPollInterval)
 	}
-	if DefaultShareSettleDelay != 1000*time.Millisecond {
-		t.Fatalf("DefaultShareSettleDelay = %v, want 1000ms", DefaultShareSettleDelay)
+	if DefaultShareSettleDelay != 1700*time.Millisecond {
+		t.Fatalf("DefaultShareSettleDelay = %v, want 1700ms", DefaultShareSettleDelay)
 	}
 
 	fakeDev := fake.NewDevice("SER-CB", "Pixel")

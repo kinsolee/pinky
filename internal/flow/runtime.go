@@ -32,7 +32,7 @@ const (
 	// DefaultColdStartDelay is the default wait after launching/waking/restarting an app.
 	DefaultColdStartDelay = 1500 * time.Millisecond
 	// DefaultShareSettleDelay is the default wait after tapping Share for the panel to slide in.
-	DefaultShareSettleDelay = 1000 * time.Millisecond
+	DefaultShareSettleDelay = 1700 * time.Millisecond
 	// DefaultClipboardPollTimeout is the max wait for clipboard change after tapping Copy link.
 	DefaultClipboardPollTimeout = 8 * time.Second
 	// DefaultClipboardPollInterval is the polling interval when waiting for clipboard change.
