@@ -106,16 +106,17 @@ func DefaultTiktokShopLinksParams(keyword string) TiktokShopLinksParams {
 
 // TiktokShopLinkItem represents one resolved product item collected by the playbook.
 type TiktokShopLinkItem struct {
-	Link              string            `json:"link"`
-	ProductID         string            `json:"productId"`
-	FinalURL          string            `json:"finalUrl"`
-	Position          CardPosition      `json:"position"`
-	Ad                bool              `json:"ad"`
-	Sold              bool              `json:"sold"`
-	Relevance         *float64          `json:"relevance,omitempty"`
-	SearchEpoch       int               `json:"searchEpoch"`
-	Sheet             bool              `json:"sheet,omitempty"`
-	ProductScreenshot ProductScreenshot `json:"productScreenshot"`
+	Link              string              `json:"link"`
+	ProductID         string              `json:"productId"`
+	FinalURL          string              `json:"finalUrl"`
+	Position          CardPosition        `json:"position"`
+	Ad                bool                `json:"ad"`
+	Sold              bool                `json:"sold"`
+	Relevance         *float64            `json:"relevance,omitempty"`
+	SearchEpoch       int                 `json:"searchEpoch"`
+	Sheet             bool                `json:"sheet,omitempty"`
+	ProductScreenshot ProductScreenshot   `json:"productScreenshot"`
+	ExtraScreenshots  []ProductScreenshot `json:"extraScreenshots,omitempty"`
 }
 
 // TiktokShopUnresolvedLink records a copied link that could not be resolved to a product ID.
@@ -350,19 +351,29 @@ func AssertItemsResolved(items []TiktokShopLinkItem) error {
 
 // AssertItemScreenshots verifies every counted item's PNG screenshot exists and matches its hash & size.
 func AssertItemScreenshots(items []TiktokShopLinkItem, runDir string) error {
-	for _, item := range items {
-		shot := item.ProductScreenshot
+	verifyShot := func(itemID string, shot ProductScreenshot) error {
 		if shot.File == "" || runDir == "" || shot.Step < 1 {
-			return fmt.Errorf("invariant violated: item %s has invalid product screenshot metadata", item.ProductID)
+			return fmt.Errorf("invariant violated: item %s has invalid product screenshot metadata", itemID)
 		}
 		path := filepath.Join(runDir, shot.File)
 		data, err := os.ReadFile(path)
 		if err != nil {
-			return fmt.Errorf("invariant violated: product screenshot %s of item %s is missing: %w", shot.File, item.ProductID, err)
+			return fmt.Errorf("invariant violated: product screenshot %s of item %s is missing: %w", shot.File, itemID, err)
 		}
 		sum := sha256.Sum256(data)
 		if hex.EncodeToString(sum[:]) != shot.SHA256 {
-			return fmt.Errorf("invariant violated: product screenshot %s of item %s sha256 mismatch", shot.File, item.ProductID)
+			return fmt.Errorf("invariant violated: product screenshot %s of item %s sha256 mismatch", shot.File, itemID)
+		}
+		return nil
+	}
+	for _, item := range items {
+		if err := verifyShot(item.ProductID, item.ProductScreenshot); err != nil {
+			return err
+		}
+		for _, extra := range item.ExtraScreenshots {
+			if err := verifyShot(item.ProductID, extra); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -412,6 +423,7 @@ type activeCard struct {
 	sheet        bool
 	shareFrame   *cardFrame
 	productFrame *cardFrame
+	extraFrames  []*cardFrame
 }
 
 type cardView struct {
@@ -569,13 +581,6 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 		if ps.Noul >= T.Popup {
 			return true
 		}
-		act := ""
-		if obs.App != nil {
-			act = obs.App.Activity
-		}
-		if !detailActivityRe.MatchString(act) {
-			return false
-		}
 		shareAns := a["sheet_share_icon"]
 		shareConf := 0.0
 		if shareAns.Confidence != nil {
@@ -583,7 +588,11 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 		}
 		reg, hasReg := TikTokBoxRegions["sheet_share_icon"]
 		iconsOnSheet := shareConf >= 0.6 && shareAns.Box != nil && BoxFitsRegion(*shareAns.Box, reg, hasReg)
-		return ps.Noul >= 0.25 || iconsOnSheet
+		var treeHasSheetShare bool
+		if obs != nil && obs.Tree != nil {
+			treeHasSheetShare = FindTreeTarget(obs.Tree, TikTokExpectedLabels["sheet_share_icon"], CenterRegion{X: rng(0.55, 1), Y: rng(0.15, 0.70)}).Candidates > 0
+		}
+		return ps.Noul >= 0.25 && (iconsOnSheet || treeHasSheetShare)
 	}
 
 	back := func(obs *Observation, a map[string]JevAnswer, reason string) (bool, error) {
@@ -680,6 +689,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 		opened                = make(map[CardPosition]bool)
 		scrolls               int
 		scrollsWithoutNewItem int
+		scrollsWithoutLocate  int
 		itemsAtLastScroll     int
 		backs                 int
 		gridWaits         int
@@ -712,6 +722,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 	resetScrolls := func() {
 		scrolls = 0
 		scrollsWithoutNewItem = 0
+		scrollsWithoutLocate = 0
 		itemsAtLastScroll = len(items)
 	}
 	setGoal := func(next tiktokGoal) {
@@ -815,9 +826,39 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 			rt.Decide(fmt.Sprintf("duplicate product %s; not counted", productID))
 		default:
 			seen[productID] = true
-			shot, err := rt.SaveProductFrame(len(items)+1, frame.step, frame.img)
+			itemIndex := len(items) + 1
+			shot, err := rt.SaveProductFrame(itemIndex, frame.step, frame.img)
 			if err != nil {
 				return false, err
+			}
+			var extraShots []ProductScreenshot
+			if targetCard != nil && len(targetCard.extraFrames) > 0 && rt.runDir != "" {
+				for idx, ef := range targetCard.extraFrames {
+					if ef == nil || ef.img == nil {
+						continue
+					}
+					data, hash, w, h, encErr := EncodePNG(ef.img)
+					if encErr != nil {
+						rt.Decide(fmt.Sprintf("gallery photo %d encode failed (ignored): %v", idx+1, encErr))
+						continue
+					}
+					fileName := fmt.Sprintf("product-%02d-gallery-%d.png", itemIndex, len(extraShots)+1)
+					if wErr := writeSecretFile(filepath.Join(rt.runDir, fileName), data); wErr != nil {
+						rt.Decide(fmt.Sprintf("gallery photo %d write failed (ignored): %v", idx+1, wErr))
+						continue
+					}
+					stepIdx := ef.step
+					if stepIdx < 1 {
+						stepIdx = frame.step
+					}
+					extraShots = append(extraShots, ProductScreenshot{
+						File:   fileName,
+						SHA256: hash,
+						Width:  w,
+						Height: h,
+						Step:   stepIdx,
+					})
+				}
 			}
 			var rel *float64
 			if targetCard != nil && targetCard.relevance != nil {
@@ -835,6 +876,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 				SearchEpoch:       epoch,
 				Sheet:             targetCard != nil && targetCard.sheet,
 				ProductScreenshot: shot,
+				ExtraScreenshots:  extraShots,
 			})
 			rt.Decide(fmt.Sprintf("stored link %d/%d: %s", len(items), params.Count, productID))
 		}
@@ -853,6 +895,74 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 		done, err := storeResolved(link, res, card, searchEpoch)
 		card = nil
 		return done, err
+	}
+
+	captureGalleryFrames := func(obs *Observation, targetCard *activeCard) {
+		if targetCard == nil || obs == nil || obs.Step == nil {
+			return
+		}
+		if rt.lastConsent != nil && rt.lastConsent.Present {
+			return
+		}
+		var baseImg image.Image
+		if targetCard.productFrame != nil {
+			baseImg = targetCard.productFrame.img
+		} else if targetCard.shareFrame != nil {
+			baseImg = targetCard.shareFrame.img
+		}
+		seenHashes := make(map[string]bool, 3)
+		if h := galleryCropHash(baseImg, targetCard.sheet); h != "" {
+			seenHashes[h] = true
+		}
+		y := 0.30
+		if targetCard.sheet {
+			y = 0.48
+		}
+		w, h := obs.Screen.SourceWidth, obs.Screen.SourceHeight
+		if obs.Tree != nil && obs.Tree.Width > 0 && obs.Tree.Height > 0 {
+			w, h = obs.Tree.Width, obs.Tree.Height
+		}
+		from := RatioPoint{X: 0.80, Y: y}
+		to := RatioPoint{X: 0.20, Y: y}
+		pFrom := screen.Point{X: int(math.Round(from.X * float64(w))), Y: int(math.Round(from.Y * float64(h)))}
+		pTo := screen.Point{X: int(math.Round(to.X * float64(w))), Y: int(math.Round(to.Y * float64(h)))}
+		settle := 350 * time.Millisecond
+		if rt.settleDelay > 0 && rt.settleDelay < settle {
+			settle = rt.settleDelay
+		}
+		for i := 0; i < 2; i++ {
+			rt.addAction(map[string]any{
+				"type":       "swipe",
+				"from":       from,
+				"to":         to,
+				"durationMs": int64(220),
+				"reason":     fmt.Sprintf("gallery photo %d", i+1),
+			})
+			if sErr := rt.device.Swipe(ctx, pFrom, pTo, 220*time.Millisecond); sErr != nil {
+				rt.Decide(fmt.Sprintf("gallery swipe %d failed (ignored): %v", i+1, sErr))
+				break
+			}
+			if slErr := rt.Sleep(ctx, settle); slErr != nil {
+				rt.Decide(fmt.Sprintf("gallery settle %d interrupted (ignored): %v", i+1, slErr))
+				break
+			}
+			img, shotErr := rt.device.Screenshot(ctx)
+			if shotErr != nil {
+				rt.Decide(fmt.Sprintf("gallery screenshot %d failed (ignored): %v", i+1, shotErr))
+				break
+			}
+			if img == nil || IsBlackImage(img) {
+				rt.Decide(fmt.Sprintf("gallery screenshot %d empty/black; stop early", i+1))
+				break
+			}
+			hash := galleryCropHash(img, targetCard.sheet)
+			if hash == "" || seenHashes[hash] {
+				rt.Decide(fmt.Sprintf("gallery photo %d unchanged; stop early", i+1))
+				break
+			}
+			seenHashes[hash] = true
+			targetCard.extraFrames = append(targetCard.extraFrames, &cardFrame{img: img, step: obs.Step.Index})
+		}
 	}
 
 	type pendingLinkResolve struct {
@@ -1030,6 +1140,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 		}
 		if chosen != nil {
 			opened[chosen.position] = true
+			scrollsWithoutLocate = 0
 			card = &activeCard{
 				position: chosen.position,
 				ad:       chosen.ad >= 0.5,
@@ -1058,11 +1169,17 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 			}
 			return false, nil
 		}
+		scrollingUnlocated := false
 		if firstUnlocated != nil {
 			card = nil
 			setGoal(goalPick)
-			if len(opened) > 0 && scrolls < params.MaxScrolls {
-				rt.Decide("remaining qualified cards have no usable box; scrolling")
+			if (len(opened) > 0 || scrollsWithoutLocate < 2) && scrolls < params.MaxScrolls {
+				if len(opened) == 0 {
+					scrollingUnlocated = true
+					rt.Decide(fmt.Sprintf("no qualified card located yet (%s); bounded scroll (%d/2)", firstUnlocated.position, scrollsWithoutLocate+1))
+				} else {
+					rt.Decide("remaining qualified cards have no usable box; scrolling")
+				}
 			} else {
 				conf := 0.0
 				if firstUnlocated.box.Confidence != nil {
@@ -1112,6 +1229,9 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 			distance = math.Min(0.7, math.Max(0.25, cards[2].box.Box.Top-0.22))
 		}
 		scrolls++
+		if scrollingUnlocated {
+			scrollsWithoutLocate++
+		}
 		newPage()
 		_, err := rt.Swipe(ctx, obs, RatioPoint{X: 0.5, Y: 0.85}, RatioPoint{X: 0.5, Y: 0.85 - distance}, 900*time.Millisecond, fmt.Sprintf("scroll %d", scrolls))
 		return false, err
@@ -1722,9 +1842,20 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 						}
 						continue
 					}
+					isDupLink := false
+					if pid, ok := ProductIDFromURL(link); ok && seen[pid] {
+						isDupLink = true
+					} else {
+						for _, it := range items {
+							if it.Link == link {
+								isDupLink = true
+								break
+							}
+						}
+					}
 					if _, hasID := ProductIDFromURL(link); !hasID && len(items)+1 < params.Count {
 						// Even if this link resolves to a new product, more items are still needed,
-						// so overlap HTTP short-link expansion with BACK and the next Observe().
+						// so overlap HTTP short-link expansion with gallery capture, BACK, and the next Observe().
 						copiedCard := card
 						copiedEpoch := searchEpoch
 						card = nil
@@ -1738,6 +1869,9 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 						go func(u string) {
 							ch <- rt.resolveLinkOnly(ctx, u)
 						}(link)
+						if !isDupLink {
+							captureGalleryFrames(obs, copiedCard)
+						}
 						setGoal(goalReturn)
 						if _, bErr := back(obs, a, "back to results"); bErr != nil {
 							if ctx.Err() == nil {
@@ -1746,6 +1880,9 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 							return false, nil, "", bErr
 						}
 						continue
+					}
+					if !isDupLink {
+						captureGalleryFrames(obs, card)
 					}
 					done, sErr := store(link)
 					if sErr != nil {
@@ -1854,14 +1991,35 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 				if located(&pShare, bShare, "share_icon", false) {
 					shareBox = &bShare
 				}
-				if shareTarget := aim(obs, "share_icon", shareBox); shareTarget != nil && shareTaps < 3 {
+				shareTarget := aim(obs, "share_icon", shareBox)
+				usedTreeFallback := false
+				if shareTarget == nil && shareTaps < 3 {
+					lookup := FindTreeTarget(obs.Tree, TikTokExpectedLabels["share_icon"], CenterRegion{X: rng(0.5, 1), Y: rng(0, 0.70)})
+					if lookup.Found != nil {
+						rt.Decide(fmt.Sprintf("share_icon fallback from the UI tree (%q)", lookup.Found.Label))
+						shareTarget = &aimResult{point: lookup.Found.Point, source: CoordTree}
+						usedTreeFallback = true
+					}
+				}
+				if shareTarget != nil && shareTaps < 3 {
 					shareTaps++
 					shareWaits = 0
-					tapped, tErr := rt.Tap(ctx, obs, shareTarget.point, "Share icon", TapOptions{
+					shareConf := 0.0
+					if bShare.Confidence != nil {
+						shareConf = *bShare.Confidence
+					}
+					jevShareUsable := pShare.Noul >= T.Present && shareConf >= T.Box && shareBox != nil
+					tapOpts := TapOptions{
 						SettleDelay:  rt.shareSettleDelay,
 						CoordSource:  shareTarget.source,
 						ExpectLabels: TikTokExpectedLabels["share_icon"],
-					})
+					}
+					if usedTreeFallback || (!jevShareUsable && shareTarget.source == CoordTree) {
+						confirmQ := SheetShareConfirm
+						tapOpts.VisualCheck = "always"
+						tapOpts.Confirm = &confirmQ
+					}
+					tapped, tErr := rt.Tap(ctx, obs, shareTarget.point, "Share icon", tapOpts)
 					if tErr != nil {
 						return false, nil, "", tErr
 					}
@@ -1911,6 +2069,55 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 		}
 	nextObs:
 	}
+}
+
+func galleryCropHash(img image.Image, sheet bool) string {
+	if img == nil {
+		return ""
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return ""
+	}
+	y0Ratio, y1Ratio := 0.18, 0.46
+	if sheet {
+		y0Ratio, y1Ratio = 0.38, 0.60
+	}
+	x0 := b.Min.X + int(math.Round(0.05*float64(w)))
+	x1 := b.Min.X + int(math.Round(0.95*float64(w)))
+	y0 := b.Min.Y + int(math.Round(y0Ratio*float64(h)))
+	y1 := b.Min.Y + int(math.Round(y1Ratio*float64(h)))
+	if x1 <= x0 || y1 <= y0 {
+		return ""
+	}
+	hasher := sha256.New()
+	if rgba, ok := img.(*image.RGBA); ok {
+		for y := y0; y < y1; y++ {
+			off0 := rgba.PixOffset(x0, y)
+			off1 := rgba.PixOffset(x1, y)
+			_, _ = hasher.Write(rgba.Pix[off0:off1])
+		}
+	} else if nrgba, ok := img.(*image.NRGBA); ok {
+		for y := y0; y < y1; y++ {
+			off0 := nrgba.PixOffset(x0, y)
+			off1 := nrgba.PixOffset(x1, y)
+			_, _ = hasher.Write(nrgba.Pix[off0:off1])
+		}
+	} else {
+		var buf [4]byte
+		for y := y0; y < y1; y++ {
+			for x := x0; x < x1; x++ {
+				r, g, bl, a := img.At(x, y).RGBA()
+				buf[0] = byte(r >> 8)
+				buf[1] = byte(g >> 8)
+				buf[2] = byte(bl >> 8)
+				buf[3] = byte(a >> 8)
+				_, _ = hasher.Write(buf[:])
+			}
+		}
+	}
+	return hex.EncodeToString(hasher.Sum(nil))
 }
 
 func searchFieldText(obs *Observation) (string, bool) {
