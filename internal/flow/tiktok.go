@@ -22,6 +22,8 @@ const (
 	TikTokPackage = "com.zhiliaoapp.musically"
 	// MaxLiveRoomEntries is the tolerated number of accidental LIVE room entries per run.
 	MaxLiveRoomEntries = 2
+	// MaxSkippedCards is the tolerated number of cards skipped per run when Share/Copy fails.
+	MaxSkippedCards = 2
 	// SheetIconSpacing is the horizontal spacing between top-right sheet icons as a ratio of screen width.
 	SheetIconSpacing = 0.11
 
@@ -679,6 +681,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 	var (
 		shareTaps         int
 		shareWaits        int
+		skippedCards      int
 		goal              = goalReachSearch
 		misses            int
 		actions           int
@@ -747,6 +750,33 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 			}
 		}
 		return nil
+	}
+
+	// failCardShareOrCopy isolates single-card Share/Copy failures: after local retries
+	// on the card are exhausted (exhaustedAlready, e.g. shareTaps >= 3, or a prior miss
+	// already retried on this card), skip back to results_grid up to MaxSkippedCards times
+	// before falling back to miss()/Takeover.
+	failCardShareOrCopy := func(obs *Observation, a map[string]JevAnswer, exhaustedAlready bool, why, intent string) (bool, error) {
+		if skippedCards < MaxSkippedCards && len(items) < params.Count && (exhaustedAlready || misses >= 1) {
+			skippedCards++
+			pos := CardPosition("current")
+			if card != nil {
+				pos = card.position
+			}
+			rt.Decide(fmt.Sprintf("skipping %s card (%d/%d) without usable share/copy: %s", pos, skippedCards, MaxSkippedCards, why))
+			card = nil
+			shareTaps = 0
+			shareWaits = 0
+			setGoal(goalReturn)
+			if _, err := back(obs, a, "skip card without usable share/copy"); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+		if err := miss(why, intent); err != nil {
+			return false, err
+		}
+		return false, nil
 	}
 
 	takeClipboard := func(before string) (string, error) {
@@ -1810,7 +1840,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 						return false, nil, "", tErr
 					}
 					if !tapped {
-						if err := miss("Copy link tap refused", "Tap \"Copy link\" in the open share panel. Do not tap any friend, contact or other app."); err != nil {
+						if _, err := failCardShareOrCopy(obs, a, false, "Copy link tap refused", "Tap \"Copy link\" in the open share panel. Do not tap any friend, contact or other app."); err != nil {
 							return false, nil, "", err
 						}
 						continue
@@ -1837,7 +1867,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 								}
 							}
 						}
-						if err := miss("clipboard has no fresh link after Copy link", "Tap \"Copy link\" in the open share panel. Do not tap any friend, contact or other app."); err != nil {
+						if _, err := failCardShareOrCopy(obs, a, false, "clipboard has no fresh link after Copy link", "Tap \"Copy link\" in the open share panel. Do not tap any friend, contact or other app."); err != nil {
 							return false, nil, "", err
 						}
 						continue
@@ -1905,7 +1935,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 				if bCopy.Confidence != nil {
 					conf = *bCopy.Confidence
 				}
-				if err := miss(fmt.Sprintf("Copy link not located (box %.2f)", conf), "Tap \"Copy link\" in the open share panel. Do not tap any friend, contact or other app."); err != nil {
+				if _, err := failCardShareOrCopy(obs, a, false, fmt.Sprintf("Copy link not located (box %.2f)", conf), "Tap \"Copy link\" in the open share panel. Do not tap any friend, contact or other app."); err != nil {
 					return false, nil, "", err
 				}
 				continue
@@ -1953,7 +1983,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 								}
 								shareTaps++
 								shareWaits = 0
-								goal = goalCopy
+								setGoal(goalCopy)
 								break
 							}
 							leftPt := RatioPoint{X: cand.point.X - SheetIconSpacing, Y: cand.point.Y}
@@ -1979,7 +2009,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 					if a["sheet_share_icon"].Confidence != nil {
 						conf = *a["sheet_share_icon"].Confidence
 					}
-					if err := miss(fmt.Sprintf("sheet Share icon not usable (box %.2f)", conf), "Open the share panel (\"Send to\") of this product with the curved-arrow Share icon at the top-right of the product sheet, the icon left of the shopping cart. Never tap the shopping cart."); err != nil {
+					if _, err := failCardShareOrCopy(obs, a, shareTaps >= 3, fmt.Sprintf("sheet Share icon not usable (box %.2f)", conf), "Open the share panel (\"Send to\") of this product with the curved-arrow Share icon at the top-right of the product sheet, the icon left of the shopping cart. Never tap the shopping cart."); err != nil {
 						return false, nil, "", err
 					}
 					continue
@@ -2027,7 +2057,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 						if card != nil {
 							card.shareFrame = &cardFrame{img: obs.Screen.Source, step: obs.Step.Index}
 						}
-						goal = goalCopy
+						setGoal(goalCopy)
 					}
 					continue
 				}
@@ -2035,7 +2065,7 @@ func runTikTokStateMachine(ctx context.Context, rt *FlowRuntime, params TiktokSh
 				if bShare.Confidence != nil {
 					conf = *bShare.Confidence
 				}
-				if err := miss(fmt.Sprintf("Share icon not usable (box %.2f)", conf), "Open the share panel (\"Send to\") of this TikTok Shop product with the Share arrow icon in the top bar."); err != nil {
+				if _, err := failCardShareOrCopy(obs, a, shareTaps >= 3, fmt.Sprintf("Share icon not usable (box %.2f)", conf), "Open the share panel (\"Send to\") of this TikTok Shop product with the Share arrow icon in the top bar."); err != nil {
 					return false, nil, "", err
 				}
 				continue

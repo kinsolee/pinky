@@ -4621,3 +4621,312 @@ func TestTikTokP13GalleryCarouselCapture(t *testing.T) {
 		}
 	})
 }
+
+func TestTikTokSingleCardShareCopyFailureIsolation(t *testing.T) {
+	runIsolationScenario := func(
+		t *testing.T,
+		brokenShare map[CardPosition]bool,
+		brokenCopy map[CardPosition]bool,
+		count int,
+	) (*RunOutput, []CardPosition) {
+		t.Helper()
+		var mu sync.Mutex
+		stage := "search"
+		var currentPos CardPosition
+		var openedHistory []CardPosition
+
+		fakeDev := fake.NewDevice("SER-P2B", "Pixel")
+		setScr := func(s string) {
+			el := []screen.Element{}
+			switch s {
+			case "search":
+				el = []screen.Element{{Ref: 1, Role: screen.RoleInput, Label: "Search", Hint: "Search", Bounds: screen.Rect{X: 100, Y: 120, W: 700, H: 100}}}
+			case "search_typed":
+				el = []screen.Element{{Ref: 1, Role: screen.RoleInput, Label: "tapete", Content: "tapete", Hint: "Search", Bounds: screen.Rect{X: 100, Y: 120, W: 700, H: 100}}}
+			case "product":
+				el = []screen.Element{{Ref: 2, Role: screen.RoleButton, Label: "Share", Bounds: screen.Rect{X: 840, Y: 110, W: 90, H: 90}}}
+			case "share":
+				el = []screen.Element{{Ref: 3, Role: screen.RoleButton, Label: "Copy link", Bounds: screen.Rect{X: 90, Y: 1820, W: 180, H: 160}}}
+			}
+			fakeDev.SetScreen(&screen.Screen{
+				Width: 1080, Height: 2400, Orientation: "portrait",
+				App:      screen.App{ID: TikTokPackage, Name: "TikTok"},
+				Elements: el,
+			})
+		}
+		setScr(stage)
+
+		posForTap := func(p screen.Point) CardPosition {
+			if p.Y < 1380 {
+				if p.X < 540 {
+					return CardTopLeft
+				}
+				return CardTopRight
+			}
+			if p.X < 540 {
+				return CardBottomLeft
+			}
+			return CardBottomRight
+		}
+
+		fakeDev.OnInput(func(a fake.Action) {
+			if a.Kind == "set_clipboard" {
+				return
+			}
+			var setClip string
+			mu.Lock()
+			switch stage {
+			case "search":
+				if a.Kind == "type" && a.Text == "tapete" {
+					stage = "search_typed"
+				}
+			case "search_typed":
+				if a.Kind == "key" && a.Text == "enter" {
+					stage = "grid"
+				}
+			case "grid":
+				if a.Kind == "tap" {
+					currentPos = posForTap(a.P)
+					openedHistory = append(openedHistory, currentPos)
+					stage = "product"
+				}
+			case "product":
+				if a.Kind == "tap" {
+					if !brokenShare[currentPos] {
+						stage = "share"
+					}
+				} else if a.Kind == "key" && a.Text == "back" {
+					stage = "grid"
+				}
+			case "share":
+				if a.Kind == "tap" {
+					if !brokenCopy[currentPos] {
+						setClip = fmt.Sprintf("https://vt.tiktok.com/ZSMp2b_%s/", currentPos)
+						stage = "product"
+					}
+				} else if a.Kind == "key" && a.Text == "back" {
+					stage = "product"
+				}
+			}
+			next := stage
+			mu.Unlock()
+			if setClip != "" {
+				_ = fakeDev.SetClipboard(context.Background(), setClip)
+			}
+			setScr(next)
+		})
+
+		jevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Questions map[string]struct {
+					Type string `json:"type"`
+				} `json:"questions"`
+			}
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &req)
+			mu.Lock()
+			st := stage
+			mu.Unlock()
+
+			ans := make(map[string]any)
+			if _, isCrop := req.Questions["risky"]; isCrop {
+				ans["risky"] = map[string]any{"type": "noul", "noul": 0.02}
+				ans["confirm"] = map[string]any{"type": "noul", "noul": 0.95}
+			} else {
+				for qName, qSpec := range req.Questions {
+					switch qName {
+					case "page":
+						ch := "results_grid"
+						if st == "search" || st == "search_typed" {
+							ch = "search_input"
+						} else if st == "product" || st == "share" {
+							ch = "product_detail"
+						}
+						ans[qName] = map[string]any{"type": "choice", "choice": ch, "confidence": 0.96, "probabilities": map[string]float64{ch: 0.96}}
+					case "field_has_keyword":
+						v := 0.01
+						if st == "search_typed" || st == "grid" {
+							v = 0.96
+						}
+						ans[qName] = map[string]any{"type": "noul", "noul": v}
+					case "top_left_price", "top_right_price", "bottom_left_price", "bottom_right_price":
+						ans[qName] = map[string]any{"type": "noul", "noul": 0.95}
+					case "top_left_card":
+						ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.25, "bottom": 0.55, "left": 0.04, "right": 0.48}, "confidence": 0.90}
+					case "top_right_card":
+						ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.25, "bottom": 0.55, "left": 0.52, "right": 0.96}, "confidence": 0.90}
+					case "bottom_left_card":
+						ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.60, "bottom": 0.90, "left": 0.04, "right": 0.48}, "confidence": 0.90}
+					case "bottom_right_card":
+						ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.60, "bottom": 0.90, "left": 0.52, "right": 0.96}, "confidence": 0.90}
+					case "share_open", "copy_link_present":
+						v := 0.01
+						if st == "share" {
+							v = 0.97
+						}
+						ans[qName] = map[string]any{"type": "noul", "noul": v}
+					case "share_icon_present":
+						ans[qName] = map[string]any{"type": "noul", "noul": 0.95}
+					case "share_icon":
+						ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.04, "bottom": 0.08, "left": 0.78, "right": 0.86}, "confidence": 0.92}
+					case "copy_link":
+						ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.76, "bottom": 0.82, "left": 0.08, "right": 0.25}, "confidence": 0.90}
+					case "relevant":
+						ans[qName] = map[string]any{"type": "noul", "noul": 0.93}
+					default:
+						if qSpec.Type == "box" {
+							ans[qName] = map[string]any{"type": "box", "box": map[string]float64{"top": 0.6, "bottom": 0.9, "left": 0.1, "right": 0.4}, "confidence": 0.05}
+						} else {
+							ans[qName] = map[string]any{"type": "noul", "noul": 0.01}
+						}
+					}
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"model": "jev-preview", "answers": ans})
+		}))
+		defer jevSrv.Close()
+
+		linkRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			pid := "1729482716253648000"
+			switch {
+			case strings.Contains(r.URL.String(), string(CardTopLeft)):
+				pid = "1729482716253648001"
+			case strings.Contains(r.URL.String(), string(CardTopRight)):
+				pid = "1729482716253648002"
+			case strings.Contains(r.URL.String(), string(CardBottomLeft)):
+				pid = "1729482716253648003"
+			case strings.Contains(r.URL.String(), string(CardBottomRight)):
+				pid = "1729482716253648004"
+			}
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     http.Header{"Location": []string{"https://www.tiktok.com/view/product/" + pid}},
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		})
+
+		jevClient, err := NewJevClient(JevConfig{Primary: JevEndpoint{BaseURL: jevSrv.URL, APIKey: "test-key"}})
+		if err != nil {
+			t.Fatalf("NewJevClient: %v", err)
+		}
+		out, err := RunTikTokShopLinks(context.Background(), FlowOptions{
+			Serial:       "SER-P2B",
+			Device:       fakeDev,
+			Jev:          jevClient,
+			LinkResolver: &LinkResolver{Transport: linkRT, Backoff: []time.Duration{time.Millisecond}},
+			LaunchMode:   LaunchNever,
+			RunDir:       t.TempDir(),
+			Sleep:        func(context.Context, time.Duration) error { return nil },
+		}, TiktokShopLinksParams{Keyword: "tapete", Count: count, MaxScrolls: 1})
+		if err != nil {
+			t.Fatalf("RunTikTokShopLinks: %v", err)
+		}
+		mu.Lock()
+		hist := append([]CardPosition(nil), openedHistory...)
+		mu.Unlock()
+		return out, hist
+	}
+
+	t.Run("skips_broken_card_exhausting_shareTaps_and_collects_remaining", func(t *testing.T) {
+		out, hist := runIsolationScenario(
+			t,
+			map[CardPosition]bool{CardTopLeft: true},
+			map[CardPosition]bool{},
+			2,
+		)
+		if !out.Success || out.Status != StatusDone {
+			t.Fatalf("expected StatusDone, got status=%s success=%v reason=%q", out.Status, out.Success, out.Reason)
+		}
+		if out.Fallbacks != 0 {
+			t.Fatalf("expected 0 takeover fallbacks when skipping 1 broken card, got %d", out.Fallbacks)
+		}
+		res := out.Result.(*TiktokShopLinksResult)
+		if len(res.Items) != 2 {
+			t.Fatalf("expected 2 items, got %d: %+v", len(res.Items), res.Items)
+		}
+		if res.Items[0].Position != CardTopRight || res.Items[1].Position != CardBottomLeft {
+			t.Fatalf("expected top_right and bottom_left items, got %+v", res.Items)
+		}
+		wantHist := []CardPosition{CardTopLeft, CardTopRight, CardBottomLeft}
+		if len(hist) != len(wantHist) || hist[0] != wantHist[0] || hist[1] != wantHist[1] || hist[2] != wantHist[2] {
+			t.Fatalf("opened history = %v, want %v (broken slot must not be re-opened)", hist, wantHist)
+		}
+		var sawSkipDecision, sawSkipBack bool
+		for _, st := range out.StepLog {
+			if strings.Contains(st.Decision, "skipping top_left card (1/2) without usable share/copy") {
+				sawSkipDecision = true
+			}
+			for _, act := range st.Actions {
+				if act["type"] == "key" && act["key"] == strings.ToUpper(string(driver.KeyBack)) && act["reason"] == "skip card without usable share/copy" {
+					sawSkipBack = true
+				}
+			}
+		}
+		if !sawSkipDecision || !sawSkipBack {
+			t.Fatalf("expected skip decision (%v) and skip BACK action (%v)", sawSkipDecision, sawSkipBack)
+		}
+	})
+
+	t.Run("fails_fast_via_miss_when_more_than_two_broken_cards", func(t *testing.T) {
+		out, hist := runIsolationScenario(
+			t,
+			map[CardPosition]bool{CardTopLeft: true, CardTopRight: true, CardBottomLeft: true},
+			map[CardPosition]bool{},
+			2,
+		)
+		if out.Success || out.Status != StatusFailed {
+			t.Fatalf("expected StatusFailed after exhausting 2-card skip budget, got status=%s success=%v reason=%q", out.Status, out.Success, out.Reason)
+		}
+		if !strings.Contains(out.Reason, "takeovers are disabled") || !strings.Contains(out.Reason, "Share icon not usable") {
+			t.Fatalf("expected fail-fast miss reason after >2 broken cards, got %q", out.Reason)
+		}
+		wantHist := []CardPosition{CardTopLeft, CardTopRight, CardBottomLeft}
+		if len(hist) != len(wantHist) || hist[0] != wantHist[0] || hist[1] != wantHist[1] || hist[2] != wantHist[2] {
+			t.Fatalf("opened history = %v, want %v (should fail on 3rd broken card before touching 4th)", hist, wantHist)
+		}
+		var skips int
+		for _, st := range out.StepLog {
+			if strings.Contains(st.Decision, "without usable share/copy") {
+				skips++
+			}
+		}
+		if skips != MaxSkippedCards {
+			t.Fatalf("expected exactly %d skipped cards before failing fast, got %d", MaxSkippedCards, skips)
+		}
+	})
+
+	t.Run("skips_card_when_copy_link_clipboard_empty_after_local_retry", func(t *testing.T) {
+		out, hist := runIsolationScenario(
+			t,
+			map[CardPosition]bool{},
+			map[CardPosition]bool{CardTopLeft: true},
+			1,
+		)
+		if !out.Success || out.Status != StatusDone {
+			t.Fatalf("expected StatusDone, got status=%s success=%v reason=%q", out.Status, out.Success, out.Reason)
+		}
+		if out.Fallbacks != 0 {
+			t.Fatalf("expected 0 takeover fallbacks, got %d", out.Fallbacks)
+		}
+		res := out.Result.(*TiktokShopLinksResult)
+		if len(res.Items) != 1 || res.Items[0].Position != CardTopRight {
+			t.Fatalf("expected 1 item from top_right, got %+v", res.Items)
+		}
+		wantHist := []CardPosition{CardTopLeft, CardTopRight}
+		if len(hist) != len(wantHist) || hist[0] != wantHist[0] || hist[1] != wantHist[1] {
+			t.Fatalf("opened history = %v, want %v", hist, wantHist)
+		}
+		var sawCopyMiss, sawSkip bool
+		for _, st := range out.StepLog {
+			if strings.Contains(st.Decision, "miss 1: clipboard has no fresh link after Copy link") {
+				sawCopyMiss = true
+			}
+			if strings.Contains(st.Decision, "skipping top_left card (1/2) without usable share/copy") {
+				sawSkip = true
+			}
+		}
+		if !sawCopyMiss || !sawSkip {
+			t.Fatalf("expected local Copy link retry miss (%v) followed by skip (%v)", sawCopyMiss, sawSkip)
+		}
+	})
+}
